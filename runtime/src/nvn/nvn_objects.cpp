@@ -188,7 +188,14 @@ void MemoryPoolFlushMappedRange(CPU& c) {
         if (!t || t->offset >= off + size || t->offset + t->storage_size <= off) continue;
         if (t->image) {  // rendered images ignore it (nvn_pipeline.cpp)
             uint64_t base = std::max(off, t->offset), end = std::min(off + size, t->offset + t->storage_size);
-            t->mark_dirty(base - t->offset, end - t->offset);
+            if (t->watched.load(std::memory_order_acquire) && (end - base) >= t->storage_size) {
+                // Write-watch already tracks the exact 4 KB pages written by the CPU; a whole-texture flush (such as
+                // nn::gfx's glyph atlas flush) would otherwise widen a few KB of changes to a full 16 MB upload.
+                // Reset hashed_submit so check_linear_content takes the watch on the very next draw.
+                t->hashed_submit.store(0, std::memory_order_release);
+            } else {
+                t->mark_dirty(base - t->offset, end - t->offset);
+            }
             film_trace(*t, "flushed", base - t->offset, end - t->offset);
         }
     }
@@ -329,10 +336,12 @@ void TextureInitialize(CPU& c) {  // NVNboolean (NVNtexture*, const NVNtextureBu
         pool_textures()[t.pool].insert(guest);
     }
     // Packaged (BNTX) textures were tiled offline with a block height often one step below the default
-    // (docs/nvn/TILING.md). The layout the builder returns does not carry it (it reads 1 for every texture in
-    // Wonder), so it only says "packaged", and the block height is the fit that matches every BNTX texture in the
-    // game: the smallest power of two >= rows * 3 / 32, at most 16 GOBs.
-    uint64_t layout = driver(c, "nvnTextureBuilderGetPackagedTextureLayout", {builder});
+    // (docs/nvn/TILING.md). nvnTextureBuilderGetPackagedTextureLayout(builder, out) writes NVNpackagedTextureLayout
+    // to x1 in SDK 5.5.0+ (returning NVNboolean); passing a scratch out pointer avoids clobbering builder+0 when x1
+    // still holds the caller's builder pointer.
+    uint64_t layout_out = scratch(c, 16);
+    st<uint64_t>(layout_out, 0);
+    uint64_t layout = driver(c, "nvnTextureBuilderGetPackagedTextureLayout", {builder, layout_out});
     if (layout >= kModuleBase && layout < kKernelBase + kKernelSize) layout = ld<uint64_t>(layout);
     if (layout) {
         uint32_t bw = 1, bh = 1, bytes = 0;

@@ -9,7 +9,7 @@
 //   - a feeder fills GetInputBuffer(index) and calls SendInputBufferForDecode(index, offset, size, pts, flags); a
 //     consumer passes its own frame memory to GetOutputBuffer(index, buffer), which the decoder fills, reads the
 //     NV12 layout with GetOutputBufferFormat (format 4) and gives the index back with ReleaseOutputBufferIndex.
-// Objects: Decoder (0x10, the game's operator new) holds our vtable and an id; Buffer (0x40) +0 offset, +4 size,
+// Objects: Decoder (0x10, the game's operator new) holds our vtable and an id; Buffer (0x30) +0 offset, +4 size,
 // +0x18 capacity, +0x28 base; MediaData (8 bytes) points at a host-side map of values.
 //
 // Decoding: on Android the device's own VP9 decoder (AMediaCodec, ByteBuffer mode, polled from the calls above: the
@@ -125,7 +125,9 @@ void MediaDataFindRect(CPU& c) {
 
 constexpr uint64_t kBufOffset = 0x0, kBufSize = 0x4, kBufCapacity = 0x18, kBufBase = 0x28;
 
-void BufferCtor(CPU& c) { std::memset(reinterpret_cast<void*>(c.x[0]), 0, 0x40); }
+// sizeof(movie::Buffer) is 0x30 (+0x28 base + 8 bytes); zeroing 0x40 overflows stack-allocated Buffers (e.g. BBCF
+// SDK 5.5.0 saves callee-saved x22 right after the 0x30-byte Buffer slot).
+void BufferCtor(CPU& c) { std::memset(reinterpret_cast<void*>(c.x[0]), 0, 0x30); }
 void BufferDtor(CPU&) {}
 void BufferSetDataAndCapacity(CPU& c) {  // (void* data, size_t capacity)
     st<uint64_t>(c.x[0] + kBufBase, c.x[1]);
@@ -202,8 +204,10 @@ struct Decoder {
         return pending.size() + ready.size();
     }
     // 8 stalled the opening film in the emulator (the reader blocked on video while the game held all 16 pictures);
-    // 64 (about 2 s of either stream) still bounds the queue.
+    // 64 (~2 s of 30 fps video) bounds video, while audio (47 packets/s, ~600 B each) gets 256 so it never hits the
+    // limit first and stalls a shared Extractor feeder thread (starving video for 150-190 ms per chunk).
     static constexpr size_t kMaxBacklog = 64;
+    size_t max_backlog() const { return audio ? 256 : kMaxBacklog; }
 #if defined(__ANDROID__)
     AMediaCodec* codec = nullptr;
     struct Input {
@@ -593,7 +597,7 @@ void movie_pump_thread(CPU& c) {
             const uint64_t now = plat::monotonic_ns();
             for (auto& [id, d] : g_decoders) {
                 if (d->started && d->codec && pump(*d, 0)) events.push_back(d->events[kOutputAvailable]);
-                if (d->started && d->input_wanted && d->backlog() < Decoder::kMaxBacklog)
+                if (d->started && d->input_wanted && d->backlog() < d->max_backlog())
                     d->input_wanted = false, events.push_back(d->events[kInputAvailable]);
                 if (!d->started) continue;
                 // NX_MOVIE_DUMP=<n>: the first n times a playing film gets no input for a second, where every guest
@@ -721,7 +725,7 @@ void DecoderAcquireInputBufferIndex(CPU& c) {
     std::lock_guard lk(g_lock);
     Decoder* d = decoder(c.x[0]);
     if (!d || !d->started || d->free_inputs.empty()) return void(c.x[0] = kTryAgain);
-    if (d->mime.size() && d->backlog() >= Decoder::kMaxBacklog) {  // P4AU's MP4 streams (P5R's CRI: as before)
+    if (d->mime.size() && d->backlog() >= d->max_backlog()) {  // P4AU's MP4 streams (P5R's CRI: as before)
         d->input_wanted = true;
         return void(c.x[0] = kTryAgain);
     }
@@ -770,7 +774,7 @@ void DecoderSendInputBufferForDecode(CPU& c) {
             d->to_codec.push_back({std::vector<uint8_t>(src, src + n), pts, flags & kEndOfStream});
             d->eos_sent |= (flags & kEndOfStream) != 0;
             const uint64_t t0 = plat::monotonic_ns();
-            output = pump(*d, 4000);
+            output = pump(*d, 0);  // movie_pump_thread drains every 2 ms; don't block the shared feeder thread
             for (int k = 0; (flags & kEndOfStream) && !d->codec_eos && k < 100 && d->free_slot() >= 0; k++)
                 output |= pump(*d, 20000);
             d->win.send_wait_ns += plat::monotonic_ns() - t0;
@@ -898,7 +902,7 @@ void DecoderReleaseOutputBufferIndex(CPU& c) {
                 d->emit(pts, flags);
                 output_event = d->events[kOutputAvailable];
             }
-            if (d->input_wanted && d->backlog() < Decoder::kMaxBacklog) {
+            if (d->input_wanted && d->backlog() < d->max_backlog()) {
                 d->input_wanted = false;
                 input_event = d->events[kInputAvailable];
             }

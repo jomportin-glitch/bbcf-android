@@ -120,6 +120,7 @@ NX_HLE("nvnDeviceGetProcAddress", nvn_device_get_proc_address);
 namespace nvn {
 
 uint64_t guest_call(CPU& c, uint64_t fn, std::initializer_list<uint64_t> args) {
+    if (!fn) return 0;
     uint64_t saved[31];
     std::memcpy(saved, c.x, sizeof saved);
     size_t k = 0;
@@ -131,6 +132,7 @@ uint64_t guest_call(CPU& c, uint64_t fn, std::initializer_list<uint64_t> args) {
 }
 
 float guest_call_f(CPU& c, uint64_t fn, std::initializer_list<uint64_t> args) {
+    if (!fn) return 0.0f;
     uint64_t saved[31];
     std::memcpy(saved, c.x, sizeof saved);
     V128 v0 = c.v[0];

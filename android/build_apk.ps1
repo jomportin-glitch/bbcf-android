@@ -15,9 +15,9 @@ if (-not $env:JAVA_HOME -and (Test-Path "C:\Program Files\Android\Android Studio
 if ($env:JAVA_HOME) { $env:PATH = "$env:JAVA_HOME\bin;$env:PATH" }
 $cmakeDir = Get-ChildItem "$sdk\cmake" -Directory -ErrorAction SilentlyContinue | Select-Object -Last 1
 if ($cmakeDir) { $env:PATH = "$($cmakeDir.FullName)\bin;$env:PATH" }
-$ndk = "$sdk\ndk\28.2.13676358"
-$bt = "$sdk\build-tools\35.0.0"
-$jar = "$sdk\platforms\android-35\android.jar"
+$ndk = if (Test-Path "$sdk\ndk\28.2.13676358") { "$sdk\ndk\28.2.13676358" } else { (Get-ChildItem "$sdk\ndk" -Directory -ErrorAction SilentlyContinue | Sort-Object Name | Select-Object -Last 1).FullName }
+$bt = if (Test-Path "$sdk\build-tools\35.0.0") { "$sdk\build-tools\35.0.0" } else { (Get-ChildItem "$sdk\build-tools" -Directory -ErrorAction SilentlyContinue | Sort-Object Name | Select-Object -Last 1).FullName }
+$jar = if (Test-Path "$sdk\platforms\android-35\android.jar") { "$sdk\platforms\android-35\android.jar" } else { (Get-ChildItem "$sdk\platforms\android-*\android.jar" -ErrorAction SilentlyContinue | Sort-Object FullName | Select-Object -Last 1).FullName }
 # Hades keeps the layout from before there were other games (private\apk, private\ba).
 $priv = if ($Game -eq "hades") { "$root\private" } else { "$root\private\$Game" }
 $out = if ($Nce) { "$priv\apk_nce" } else { "$priv\apk" }
@@ -35,7 +35,7 @@ foreach ($abi in $abiList) {
     }
     if ($Release) { cmake -B $build -DNX_RELEASE=ON | Out-Null }
     $targets = @($Game)
-    if (($Game -eq "p5r" -or $Game -eq "p4g" -or $Game -eq "p4au") -and $abi -eq "arm64-v8a") {
+    if (($Game -eq "p5r" -or $Game -eq "p4g" -or $Game -eq "p4au" -or $Game -eq "bbcf") -and $abi -eq "arm64-v8a") {
         $harness = "$root\private\build\spirv_harness_android\libspirvharness.so"
         if (-not (Test-Path $harness)) {
             throw "missing $harness"
@@ -119,8 +119,14 @@ if (Test-Path $java) {
 }
 $apk.Dispose()
 
+$keystore = "$env:USERPROFILE\.android\debug.keystore"
+if (-not (Test-Path $keystore)) {
+    New-Item -ItemType Directory -Force (Split-Path $keystore) | Out-Null
+    & keytool -genkeypair -v -keystore $keystore -storepass android -alias androiddebugkey -keypass android `
+        -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US" | Out-Null
+}
 & "$bt\zipalign.exe" -f -p 4 "$out\base.apk" "$out\aligned.apk"
-& "$bt\apksigner.bat" sign --ks "$env:USERPROFILE\.android\debug.keystore" --ks-pass pass:android --key-pass pass:android `
+& "$bt\apksigner.bat" sign --ks $keystore --ks-pass pass:android --key-pass pass:android `
     --out "$out\$Game.apk" "$out\aligned.apk"
 if ($LASTEXITCODE) { throw "apksigner failed" }
 $size = [math]::Round((Get-Item "$out\$Game.apk").Length / 1MB, 1)

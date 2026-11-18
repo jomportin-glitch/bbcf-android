@@ -74,7 +74,7 @@ const std::map<uint32_t, int32_t> kDeviceInfo = {
     {53, 0x4},
     {54, 0x20},
     {55, 0x800},  // provisional: the driver reads [dev+0xac]
-    {56, 0x0},  // provisional: the driver reads [dev+0x44]
+    {56, 0x20},  // NVN_DEVICE_INFO_LINEAR_TEXTURE_STRIDE_ALIGNMENT (32 bytes on Tegra X1; 0 broke nn::gfx stride rounding)
     {57, 0x80},
     {58, 0x0},  // provisional: the driver reads [dev+0xc8]
     {59, 0x1},  // provisional: the driver reads !byte[dev+0x1b1d]

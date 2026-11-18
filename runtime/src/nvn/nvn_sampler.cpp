@@ -102,8 +102,10 @@ void film_trace(const Texture& t, const char* what, uint64_t a, uint64_t b) {
 void check_linear_content(Texture& t) {
     // Every 4th presented frame at most (every 4th submit was about every frame, ~1 ms); a new glyph shows 3 frames late.
     uint64_t frame = g_frame.load(std::memory_order_relaxed) + 1;
-    if (film_plane(t) && t.image && !t.image->rendered && t.hashed_submit && t.hashed_submit + 1 > frame)
-        film_trace(t, "skipped (checked this frame)", t.hashed_submit, frame);
+    uint64_t prev_submit = t.hashed_submit.load(std::memory_order_relaxed);
+    bool is_watched = t.watched.load(std::memory_order_relaxed);
+    if (film_plane(t) && t.image && !t.image->rendered && prev_submit && prev_submit + 1 > frame)
+        film_trace(t, "skipped (checked this frame)", prev_submit, frame);
     static const uint64_t hash_small = [] {
         const char* e = std::getenv("NX_HASH_SMALL");
         return e ? std::strtoull(e, nullptr, 10) : 0;
@@ -111,9 +113,9 @@ void check_linear_content(Texture& t) {
     bool small = hash_small && t.storage_size <= hash_small;
     // Film-sized pitch-linear planes (P5R's NV12 chroma, under 1 MB) every frame: a new picture each frame.
     if ((!t.stride && !small) || !t.memory || !t.image || t.image->rendered ||
-        (t.hashed_submit && t.hashed_submit + (t.watched || film_plane(t) ? 1 : 4) > frame))
+        (prev_submit && prev_submit + (is_watched || film_plane(t) ? 1 : 4) > frame))
         return;
-    t.hashed_submit = frame;
+    t.hashed_submit.store(frame, std::memory_order_relaxed);
     // 1 MB and more (the glyph cache): page protection says whether the CPU wrote it, every frame, at no cost.
     if (t.stride && t.storage_size >= (1u << 20)) {
         // A watch armed over an image uploaded before (an earlier frame, or by another texture sharing it) cannot
@@ -121,11 +123,12 @@ void check_linear_content(Texture& t) {
         // upload follows). P5R's film luma, drawn two frames in a row, kept the first frame's upload while the CPU
         // had written the next picture in between.
         bool armed_late = false;
-        if (!t.watched && !t.content_hash) {
-            t.watched = plat::write_watch_add(t.memory, t.storage_size);
-            armed_late = t.watched && t.image->uploaded;
+        if (!is_watched && !t.content_hash) {
+            is_watched = plat::write_watch_add(t.memory, t.storage_size);
+            if (is_watched) t.watched.store(true, std::memory_order_release);
+            armed_late = is_watched && t.image->uploaded;
         }
-        if (t.watched) {
+        if (is_watched) {
             uint64_t lo, hi;
             bool w = plat::write_watch_take(t.memory, &lo, &hi);
             film_trace(t, w ? "watch: written" : "watch: clean", lo, hi);

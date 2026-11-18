@@ -34,6 +34,7 @@ struct Out {
     uint64_t front_used = 0;  // bytes of queued.front() already mixed (into_render)
     std::shared_ptr<EventState> event = std::make_shared<EventState>();
     bool started = false;
+    uint64_t gen = 0;  // bumped on open/close so late callbacks from a closed AudioOut are dropped
     // With an AudioRenderer running (P4AU: the game's sound on the renderer, its films' sound on an AudioOut) both go
     // to the one device: queued one after the other they took turns and each played at half speed, so the render
     // thread mixes AudioOut's samples into its own frames instead (mix_audio_out) and the player thread stands by.
@@ -94,7 +95,7 @@ void player() {
     using clock = std::chrono::steady_clock;
     auto next = clock::now();
     for (;;) {
-        uint64_t buf = 0, size = 0;
+        uint64_t buf = 0, size = 0, gen = 0;
         {
             std::unique_lock lk(g_out.lock);
             auto ready = [&] {
@@ -105,6 +106,7 @@ void player() {
             if (!ready()) continue;
             buf = g_out.queued.front();
             g_out.queued.pop_front();
+            gen = g_out.gen;
             size = ld<uint64_t>(buf + 16);
         }
         if (device && plat::audio_submit(reinterpret_cast<const void*>(ld<uint64_t>(buf)), size,
@@ -113,7 +115,8 @@ void player() {
         next = std::max(next, clock::now() - std::chrono::milliseconds(50));
         next += std::chrono::microseconds(size * 1000000 / kBytesPerSecond);
         std::this_thread::sleep_until(next);
-        release(reinterpret_cast<void*>(buf));
+        std::lock_guard lk(g_out.lock);
+        if (g_out.gen == gen) release_locked(buf);
     }
 }
 
@@ -123,8 +126,21 @@ void InitializeAudioOutParameter(CPU& c) {  // {u32 sample_rate; u16 channels; u
     st<uint16_t>(c.x[0] + 6, 0);
 }
 
+void reset_audio_out_locked() {  // g_out.lock held
+    g_out.started = false;
+    g_out.queued.clear();
+    g_out.released.clear();
+    g_out.front_used = 0;
+    g_out.event->signaled = false;
+    g_out.gen++;
+}
+
 void OpenDefaultAudioOut(CPU& c) {  // (AudioOut*, os::SystemEvent*, const AudioOutParameter&)
     uint64_t out = c.x[0], sysev = c.x[1];
+    {
+        std::lock_guard lk(g_out.lock);
+        reset_audio_out_locked();
+    }
     // Give the guest a system event backed by our kernel event: nn::os::AttachSystemEvent(type, read, managed,
     // write, managed, clear mode = manual).
     auto w = std::make_shared<KEvent>();
@@ -152,6 +168,10 @@ void OpenDefaultAudioOut(CPU& c) {  // (AudioOut*, os::SystemEvent*, const Audio
 // name: the same output. Before these were taken, P4AU's no-event open went to the sdk's own code and the audout:u
 // stub, our player thread never started, no buffer came back and the opening film froze after its first second.
 void OpenDefaultAudioOutNoEvent(CPU& c) {  // (AudioOut*, const AudioOutParameter&)
+    {
+        std::lock_guard lk(g_out.lock);
+        reset_audio_out_locked();
+    }
     st<uint64_t>(c.x[0], 0xA0D10);  // opaque
     static std::once_flag once;
     std::call_once(once, [] { std::thread(player).detach(); });
@@ -179,9 +199,17 @@ void StartAudioOut(CPU& c) {
 void StopAudioOut(CPU&) {
     std::lock_guard lk(g_out.lock);
     g_out.started = false;
+    g_out.front_used = 0;
+    while (!g_out.queued.empty()) {
+        release_locked(g_out.queued.front());
+        g_out.queued.pop_front();
+    }
 }
 
-void CloseAudioOut(CPU&) {}
+void CloseAudioOut(CPU&) {
+    std::lock_guard lk(g_out.lock);
+    reset_audio_out_locked();
+}
 
 void SetAudioOutBufferInfo(CPU& c) {  // (AudioOutBuffer*, void* data, size_t capacity, size_t size)
     st<uint64_t>(c.x[0], c.x[1]);
@@ -265,12 +293,28 @@ uint64_t sdk_base() {
 // The two by symbol when the sdk exports them (P4AU's SDK 12.3.3 does, at other offsets than Wonder's SDK 16: with
 // Wonder's offsets the renderer was never found, nothing signalled the game's audio event, its sound thread stopped
 // after one update and screens waiting for a sound never went on); Wonder's offsets otherwise.
+uint32_t ldr_w0_offset(const char* sym, uint32_t fallback) {
+    uint64_t fn = find_symbol(sym);
+    if (fn) {
+        uint32_t w = ld<uint32_t>(fn);
+        if ((w & 0xFFC003FFu) == 0xB9400000u) return ((w >> 10) & 0xFFFu) * 4;
+    }
+    return fallback;
+}
+
 uint64_t renderer_vtable() {
     static uint64_t v = [] {
+        // SDK 12+ (P4AU, P5R, etc.)
         uint64_t s = find_symbol(
             "_ZTVN2nn2sf6detail38ObjectImplFactoryWithStatefulAllocatorINS0_13InterfaceInfoINS_5audio6detail14IAudioRendererEE4_"
             "tABINS7_5_tO2NINS4_6server24AudioRendererManagerImpl17AudioRendererImplEE4typeES6_E4typeENS0_24StatefulAllocation"
             "PolicyINS0_16ExpHeapAllocatorEEEE6ObjectE");
+        // SDK 5.x (BlazBlue Central Fiction, etc.)
+        if (!s)
+            s = find_symbol(
+                "_ZTVN2nn2sf6detail38ObjectImplFactoryWithStatefulAllocatorINS0_4impl6detail16ImplTemplateBaseINS_5audio6detail14"
+                "IAudioRendererES8_NS1_18EmplacedImplHolderINS6_6server24AudioRendererManagerImpl17AudioRendererImplEvEESD_EENS0_24"
+                "StatefulAllocationPolicyINS0_16ExpHeapAllocatorEEEE6ObjectE");
         return s ? s : sdk_base() + kRendererVtable;
     }();
     return v;
@@ -368,43 +412,61 @@ void render_block_done(void* ctx) {
 }
 
 void capture_device_sink(uint64_t proc) {  // proc: nn::audio::dsp::CommandListProcessor after Process
+    // SDK 5.x has TargetSampleRate at +0x24 and uses the older command header (+4 size, +6 id, +0x10 enabled;
+    // DownMix6chTo2ch = 13, DeviceSink = 15, name +0x14, buffers +0x118, inputs +0x120, indices +0x124).
+    // SDK 12/16 has TargetSampleRate at +0x28 (+4 enabled, +5 id, +6 size; DownMix = 17, DeviceSink = 19).
+    static const uint32_t rate_off =
+        ldr_w0_offset("_ZNK2nn5audio3dsp20CommandListProcessor19GetTargetSampleRateEv", 0x28);
+    const bool old_cmd = rate_off == 0x24;
     uint64_t cmd = ld<uint64_t>(proc) + 0x20;  // the list header, then the commands (+8 is the cursor: at the end)
-    uint32_t count = ld<uint32_t>(proc + 0x1c), samples = ld<uint32_t>(proc + 0x20), rate = ld<uint32_t>(proc + 0x28);
+    uint32_t count = ld<uint32_t>(proc + 0x1c), samples = ld<uint32_t>(proc + 0x20), rate = ld<uint32_t>(proc + rate_off);
     uint32_t frames = rate == 48000 ? samples : kFrame;  // other rates: the upsampler's 48 kHz buffers
     bool downmixed = false;
-    for (uint32_t i = 0; i < count && ld<uint32_t>(cmd) == 0xcafebabe; i++, cmd += ld<int16_t>(cmd + 6)) {
-        if (!ld<uint8_t>(cmd + 4)) continue;
-        uint8_t id = ld<uint8_t>(cmd + 5);
-        if (id == kCmdDownMix6chTo2ch) downmixed = true;
-        if (id != kCmdDeviceSink) continue;
-        uint64_t buffers = ld<uint64_t>(cmd + 0x128);
-        uint32_t inputs = ld<uint32_t>(cmd + 0x130);
-        static bool once = false;
-        if (!once) {
-            once = true;
-            log("audio: device sink '%s', %u inputs%s, %u samples at %u Hz", reinterpret_cast<const char*>(cmd + 0x20),
-                inputs, downmixed ? " (downmixed to stereo)" : "", samples, rate);
-        }
-        if (!buffers || !inputs || frames != kFrame) continue;
-        auto ch = [&](uint32_t k) {
-            return reinterpret_cast<const int32_t*>(buffers + uint64_t(ld<int16_t>(cmd + 0x134 + 2 * k)) * frames * 4);
-        };
-        const int32_t* l = ch(0);
-        const int32_t* r = inputs > 1 ? ch(1) : l;
-        // Six channels without the sdk's own downmix (FL FR FC LFE RL RR): fold them to stereo here.
-        const int32_t *c = nullptr, *rl = nullptr, *rr = nullptr;
-        if (inputs >= 6 && !downmixed) c = ch(2), rl = ch(4), rr = ch(5);
-        RenderLock lk(g_render.lock);
-        for (int s = 0; s < kFrame; s++) {
-            int64_t a = l[s], b = r[s];
-            if (c) {
-                a += (int64_t(c[s]) + rl[s]) * 707 / 1000;
-                b += (int64_t(c[s]) + rr[s]) * 707 / 1000;
+    for (uint32_t i = 0; i < count && ld<uint32_t>(cmd) == 0xcafebabe; i++) {
+        const int16_t step = old_cmd ? ld<int16_t>(cmd + 4) : ld<int16_t>(cmd + 6);
+        const uint8_t enabled = old_cmd ? ld<uint8_t>(cmd + 0x10) : ld<uint8_t>(cmd + 4);
+        const int16_t id = old_cmd ? ld<int16_t>(cmd + 6) : int16_t(ld<uint8_t>(cmd + 5));
+        if (step <= 0) break;
+        if (enabled) {
+            if (id == (old_cmd ? 13 : int16_t(kCmdDownMix6chTo2ch))) downmixed = true;
+            if (id == (old_cmd ? 15 : int16_t(kCmdDeviceSink))) {
+                const uint32_t name_off = old_cmd ? 0x14u : 0x20u;
+                const uint32_t buf_off = old_cmd ? 0x118u : 0x128u;
+                const uint32_t in_off = old_cmd ? 0x120u : 0x130u;
+                const uint32_t idx_off = old_cmd ? 0x124u : 0x134u;
+                uint64_t buffers = ld<uint64_t>(cmd + buf_off);
+                uint32_t inputs = ld<uint32_t>(cmd + in_off);
+                static bool once = false;
+                if (!once) {
+                    once = true;
+                    log("audio: device sink '%s', %u inputs%s, %u samples at %u Hz (%s cmd layout)",
+                        reinterpret_cast<const char*>(cmd + name_off), inputs,
+                        downmixed ? " (downmixed to stereo)" : "", samples, rate, old_cmd ? "SDK5" : "SDK12+");
+                }
+                if (buffers && inputs && frames == kFrame) {
+                    auto ch = [&](uint32_t k) {
+                        return reinterpret_cast<const int32_t*>(buffers + uint64_t(ld<int16_t>(cmd + idx_off + 2 * k)) * frames * 4);
+                    };
+                    const int32_t* l = ch(0);
+                    const int32_t* r = inputs > 1 ? ch(1) : l;
+                    // Six channels without the sdk's own downmix (FL FR FC LFE RL RR): fold them to stereo here.
+                    const int32_t *c = nullptr, *rl = nullptr, *rr = nullptr;
+                    if (inputs >= 6 && !downmixed) c = ch(2), rl = ch(4), rr = ch(5);
+                    RenderLock lk(g_render.lock);
+                    for (int s = 0; s < kFrame; s++) {
+                        int64_t a = l[s], b = r[s];
+                        if (c) {
+                            a += (int64_t(c[s]) + rl[s]) * 707 / 1000;
+                            b += (int64_t(c[s]) + rr[s]) * 707 / 1000;
+                        }
+                        g_render.mix[2 * s] += int32_t(std::clamp<int64_t>(a, INT32_MIN, INT32_MAX));
+                        g_render.mix[2 * s + 1] += int32_t(std::clamp<int64_t>(b, INT32_MIN, INT32_MAX));
+                    }
+                    g_render.mixed = true;
+                }
             }
-            g_render.mix[2 * s] += int32_t(std::clamp<int64_t>(a, INT32_MIN, INT32_MAX));
-            g_render.mix[2 * s + 1] += int32_t(std::clamp<int64_t>(b, INT32_MIN, INT32_MAX));
         }
-        g_render.mixed = true;
+        cmd += step;
     }
 }
 
@@ -615,9 +677,14 @@ void OpenAudioRenderer(CPU& c) {
     // the renderer is switched to manual/CPU; otherwise every call failed with 0x40299 and nothing was ever rendered
     // (streamed music never advanced, and the opening cutscene waited for it forever).
     uint64_t system = impl + 0x60;
-    log("audio: execution mode %u, rendering device %u -> 1, 1", ld<uint32_t>(system + 0x2d0), ld<uint32_t>(system + 0x2d4));
-    st<uint32_t>(system + 0x2d0, 1);
-    st<uint32_t>(system + 0x2d4, 1);
+    const uint32_t exec_off =
+        ldr_w0_offset("_ZNK2nn5audio6server17AudioRenderSystem16GetExecutionModeEv", 0x2d0);
+    const uint32_t dev_off =
+        ldr_w0_offset("_ZNK2nn5audio6server17AudioRenderSystem18GetRenderingDeviceEv", 0x2d4);
+    log("audio: execution mode (+0x%x) %u, rendering device (+0x%x) %u -> 1, 1", exec_off,
+        ld<uint32_t>(system + exec_off), dev_off, ld<uint32_t>(system + dev_off));
+    st<uint32_t>(system + exec_off, 1);
+    st<uint32_t>(system + dev_off, 1);
     {
         std::lock_guard lk(g_renderers_lock);
         g_renderers.push_back(impl);
@@ -668,6 +735,7 @@ void two(CPU& c) { c.x[0] = 2; }
 
 NX_HLE("_ZN2nn5audio39AcquireAudioDeviceNotificationForOutputEPNS_2os11SystemEventE", AcquireAudioDeviceNotificationForOutput);
 NX_HLE("_ZN2nn5audio25ListAudioOutputDeviceNameEPNS0_15AudioDeviceNameEi", ListAudioOutputDeviceName);
+NX_HLE("_ZN2nn5audio19ListAudioDeviceNameEPNS0_15AudioDeviceNameEi", ListAudioOutputDeviceName);
 NX_HLE("_ZN2nn5audio30GetActiveAudioOutputDeviceNameEPNS0_15AudioDeviceNameE", GetActiveAudioOutputDeviceName);
 NX_HLE("_ZN2nn5audio26SetAudioDeviceOutputVolumeEPKNS0_15AudioDeviceNameEf", zero);
 NX_HLE("_ZN2nn5audio41GetActiveAudioDeviceChannelCountForOutputEv", two);

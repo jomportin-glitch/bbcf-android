@@ -316,6 +316,16 @@ if(ANDROID AND (NX_GAME STREQUAL "p4au" OR NX_GAME STREQUAL "p4auimport"))
     target_link_options(p4auimport PRIVATE -Wl,-z,max-page-size=16384)
 endif()
 
+# BlazBlue Central Fiction import on the phone (games/bbcf/import, ImportActivity)
+if(ANDROID AND (NX_GAME STREQUAL "bbcf" OR NX_GAME STREQUAL "bbcfimport"))
+    add_library(bbcfimport SHARED games/bbcf/import/bbcf_import_jni.cpp games/bbcf/import/bbcf_shaders.cpp
+        "${NX_IMPORTER_DIR}/nximport.cpp" "${NX_IMPORTER_DIR}/nxcrypto.cpp")
+    target_include_directories(bbcfimport PRIVATE "${NX_IMPORTER_DIR}" games/bbcf/import runtime/include)
+    target_compile_options(bbcfimport PRIVATE -O2 -fvisibility=hidden -march=armv8-a+crypto)
+    target_link_libraries(bbcfimport PRIVATE log dl z)
+    target_link_options(bbcfimport PRIVATE -Wl,-z,max-page-size=16384)
+endif()
+
 
 if(NX_RELEASE)
     target_compile_definitions(${NX_GAME} PRIVATE NX_RELEASE)
