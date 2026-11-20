@@ -24,7 +24,7 @@ void reserve(uint64_t addr, uint64_t size, const char* what) {
 }  // namespace
 
 void memory_init() {
-    reserve(kModuleBase, 0x20000000, "modules");
+    reserve(kModuleBase, 0x80000000ull, "modules");
     reserve(kHeapBase, kHeapMax, "heap");
     reserve(kAliasBase, kAliasSize, "alias");
     reserve(kStackBase, kStackSize, "stack");

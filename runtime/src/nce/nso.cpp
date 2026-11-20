@@ -11,7 +11,7 @@ namespace nx::nce {
 namespace {
 
 constexpr int64_t DT_NULL = 0, DT_PLTRELSZ = 2, DT_STRTAB = 5, DT_SYMTAB = 6, DT_RELA = 7, DT_RELASZ = 8,
-                  DT_SYMENT = 11, DT_JMPREL = 23, DT_INIT_ARRAY = 25, DT_FINI_ARRAY = 26, DT_INIT_ARRAYSZ = 27,
+                  DT_SYMENT = 11, DT_INIT = 12, DT_JMPREL = 23, DT_INIT_ARRAY = 25, DT_FINI_ARRAY = 26, DT_INIT_ARRAYSZ = 27,
                   DT_FINI_ARRAYSZ = 28;
 
 template <typename T>
@@ -219,6 +219,7 @@ std::unique_ptr<NsoModule> load_nso_bytes(const std::vector<uint8_t>& raw, const
     mi.symbols = m->symbols.data(), mi.symbol_count = m->symbols.size();
     mi.init_array = m->init_array.data(), mi.init_count = m->init_array.size();
     mi.fini_array = m->fini_array.data(), mi.fini_count = m->fini_array.size();
+    if (dyn.count(DT_INIT)) mi.dt_init = dyn[DT_INIT];
     return m;
 }
 

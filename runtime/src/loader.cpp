@@ -22,13 +22,13 @@ namespace nx {
 
 bool g_trace = false;
 std::atomic<uint64_t> g_frame{0};
+std::vector<LoadedModule> g_modules;
 
 namespace {
 
 std::mutex g_log_lock;
 FILE* g_log_file = nullptr;
 
-std::vector<LoadedModule> g_modules;
 std::unordered_map<std::string, uint64_t> g_exports;
 
 struct Thunk {
@@ -358,6 +358,7 @@ void load_modules(const ModuleInfo* const* mods, size_t count, const std::string
                 if (target) linked++;
             }
             if (!target && !s.imported) target = lm.base + s.value;
+            if (!target && s.value) target = lm.base + s.value;
             if (!target) {
                 // Unresolved: functions get a logging stub; data stays null.
                 if (s.type == 2 || s.type == 0) target = hle_address(s.name);

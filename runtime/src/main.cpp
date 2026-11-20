@@ -74,8 +74,9 @@ static void call_preserving(CPU& c, uint64_t target) {
 // in its first instructions (SDK 9: adjacent; SDK 16: another adrp in between). Follow the adrp targets until
 // that load.
 static uint64_t init_status_addr(const ModuleInfo& m) {
+    const uint64_t dt_init = m.dt_init ? m.dt_init : kDtInit;
     uint64_t page[32] = {};
-    for (uint64_t pc = m.base + kDtInit; pc < m.base + kDtInit + 0x40; pc += 4) {
+    for (uint64_t pc = m.base + dt_init; pc < m.base + dt_init + 0x40; pc += 4) {
         uint32_t w = ld<uint32_t>(pc);
         if ((w & 0x9F000000) == 0x90000000) {  // adrp
             int64_t imm = int64_t(((w >> 5) & 0x7FFFF) << 2 | ((w >> 29) & 3)) << 43 >> 31;  // sign-extended << 12
@@ -91,8 +92,9 @@ static uint64_t init_status_addr(const ModuleInfo& m) {
 // and 14 are the start and end of the module's .tdata (checked on SDK 16: Wonder's main 0x359cc18..0x359cc28,
 // sdk empty). Returns false when the pattern is not there (SDK 9 modules have no .tdata to worry about).
 static bool tdata_range(const ModuleInfo& m, uint64_t& start, uint64_t& end) {
+    const uint64_t dt_init = m.dt_init ? m.dt_init : kDtInit;
     uint64_t page[32] = {}, lo = ~0ull, hi = 0;
-    for (uint64_t pc = m.base + kDtInit; pc < m.base + kDtInit + 0x100; pc += 4) {
+    for (uint64_t pc = m.base + dt_init; pc < m.base + dt_init + 0x100; pc += 4) {
         uint32_t w = ld<uint32_t>(pc);
         if ((w & 0x9F000000) == 0x90000000) {  // adrp
             int64_t imm = int64_t(((w >> 5) & 0x7FFFF) << 2 | ((w >> 29) & 3)) << 43 >> 31;
@@ -108,7 +110,8 @@ static bool tdata_range(const ModuleInfo& m, uint64_t& start, uint64_t& end) {
 }
 
 static void init_module(CPU& c, const ModuleInfo& m) {
-    call_preserving(c, m.base + kDtInit);
+    const uint64_t dt_init = m.dt_init ? m.dt_init : kDtInit;
+    call_preserving(c, m.base + dt_init);
     uint32_t status = ld<uint32_t>(init_status_addr(m));
     if (status == 1)
         for (size_t k = 0; k < m.init_count; k++) call_preserving(c, m.base + m.init_array[k]);
@@ -122,7 +125,10 @@ static void rtld_mark(CPU&) {}
 // nnMain, as called by nn::init::Start: the constructors need the program's allocator, which nninitStartup has
 // set up by now, so they run here, right before the real nnMain.
 static void nn_main(CPU& c) {
-    init_module(c, *g_sdk);
+    for (auto& lm : g_modules) {
+        if (lm.info == g_main) continue;
+        init_module(c, *lm.info);
+    }
     init_module(c, *g_main);
     game::after_init();
     log("entering nnMain");
@@ -182,7 +188,7 @@ void boot() {
     for (int k = 0; k <= 9; k++) mod_names.push_back("subsdk" + std::to_string(k));
 
     uint64_t next_base = kModuleBase;
-    constexpr uint64_t kModuleSpan = 0x20000000ull;
+    constexpr uint64_t kModuleSpan = 0x80000000ull;
     for (const auto& name : mod_names) {
         std::string mod_file = find_mod_exefs(name);
         std::string error;
@@ -193,13 +199,15 @@ void boot() {
             auto m = nce::load_nso(mod_file, name, base, error);
             if (m) nso.push_back(std::move(m));
             else log("nce: error loading mod %s: %s", mod_file.c_str(), error.c_str());
-        } else if (name == "main" || name == "sdk") {
+        } else {
+            const bool required = (name == "main" || name == "sdk");
             if (image) {
                 auto it = image->exefs().find(name);
                 if (it != image->exefs().end()) {
                     auto m = nce::load_nso_bytes(it->second, std::string("ExeFS/") + name, name, base, error);
                     if (m) nso.push_back(std::move(m));
-                } else {
+                    else log("nce: error loading %s: %s", name.c_str(), error.c_str());
+                } else if (required) {
                     fatal("the game file's ExeFS has no %s", name.c_str());
                 }
             } else {
@@ -207,7 +215,8 @@ void boot() {
                 if (fs::is_regular_file(fs::u8path(exefs) / fs::u8path(name), ec)) {
                     auto m = nce::load_nso(exefs + "/" + name, name, base, error);
                     if (m) nso.push_back(std::move(m));
-                } else {
+                    else log("nce: error loading %s: %s", name.c_str(), error.c_str());
+                } else if (required) {
                     fatal("exefs/%s not found (copy the exefs folder of your own dump there)", name.c_str());
                 }
             }

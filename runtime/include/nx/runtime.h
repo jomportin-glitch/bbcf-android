@@ -92,6 +92,7 @@ struct LoadedModule {
 void load_modules(const ModuleInfo* const* mods, size_t count, const std::string& data_dir, const uint8_t* const* images = nullptr);
 uint64_t find_symbol(const char* name);  // 0 when not found
 const LoadedModule* module_at(uint64_t addr);
+extern std::vector<LoadedModule> g_modules;
 std::string describe(uint64_t addr);  // "sdk+0x1234 (symbol+0x10)"
 
 // ---- HLE ------------------------------------------------------------------------------------------------------
