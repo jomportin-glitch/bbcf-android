@@ -199,15 +199,14 @@ void boot() {
             auto m = nce::load_nso(mod_file, name, base, error);
             if (m) nso.push_back(std::move(m));
             else log("nce: error loading mod %s: %s", mod_file.c_str(), error.c_str());
-        } else {
-            const bool required = (name == "main" || name == "sdk");
+        } else if (name == "main" || name == "sdk") {
             if (image) {
                 auto it = image->exefs().find(name);
                 if (it != image->exefs().end()) {
                     auto m = nce::load_nso_bytes(it->second, std::string("ExeFS/") + name, name, base, error);
                     if (m) nso.push_back(std::move(m));
                     else log("nce: error loading %s: %s", name.c_str(), error.c_str());
-                } else if (required) {
+                } else {
                     fatal("the game file's ExeFS has no %s", name.c_str());
                 }
             } else {
@@ -216,7 +215,7 @@ void boot() {
                     auto m = nce::load_nso(exefs + "/" + name, name, base, error);
                     if (m) nso.push_back(std::move(m));
                     else log("nce: error loading %s: %s", name.c_str(), error.c_str());
-                } else if (required) {
+                } else {
                     fatal("exefs/%s not found (copy the exefs folder of your own dump there)", name.c_str());
                 }
             }

@@ -1266,6 +1266,127 @@ void GetH264NalUnitStartPositionAndNalSize(CPU& c) {
     c.x[0] = 1;
 }
 
+// bool GetH264PropertiresFromSeqParamSetData(const uint8_t* sps, size_t size, int* width, int* height, double* fps)
+void GetH264PropertiresFromSeqParamSetData(CPU& c) {
+    const uint64_t psps = c.x[0], sz = c.x[1], pw = c.x[2], ph = c.x[3], pfps = c.x[4];
+    if (!psps || !sz || !pw || !ph || !pfps) return void(c.x[0] = 0);
+    const uint8_t* src = reinterpret_cast<const uint8_t*>(psps);
+
+    // Remove emulation prevention bytes 0x00 0x00 0x03
+    std::vector<uint8_t> rb;
+    rb.reserve(sz);
+    for (size_t i = 0; i < sz; i++) {
+        if (i + 2 < sz && src[i] == 0 && src[i + 1] == 0 && src[i + 2] == 3) {
+            rb.push_back(0);
+            rb.push_back(0);
+            i += 2;
+        } else {
+            rb.push_back(src[i]);
+        }
+    }
+
+    size_t bit_pos = 0;
+    auto read_bits = [&](int n) -> uint32_t {
+        uint32_t v = 0;
+        for (int b = 0; b < n; b++) {
+            if (bit_pos / 8 >= rb.size()) return 0;
+            uint8_t byte = rb[bit_pos / 8];
+            v = (v << 1) | ((byte >> (7 - (bit_pos % 8))) & 1);
+            bit_pos++;
+        }
+        return v;
+    };
+    auto read_ue = [&]() -> uint32_t {
+        int zeros = 0;
+        while (bit_pos / 8 < rb.size() && read_bits(1) == 0) zeros++;
+        if (zeros == 0) return 0;
+        return (1u << zeros) - 1 + read_bits(zeros);
+    };
+    auto read_se = [&]() -> int32_t {
+        uint32_t v = read_ue();
+        return (v & 1) ? int32_t((v + 1) / 2) : -int32_t(v / 2);
+    };
+
+    if (rb.size() && (rb[0] & 0x1F) == 7) read_bits(8);
+    uint32_t profile_idc = read_bits(8);
+    read_bits(16);
+    read_ue();
+    if (profile_idc == 100 || profile_idc == 110 || profile_idc == 122 || profile_idc == 244 ||
+        profile_idc == 44 || profile_idc == 83 || profile_idc == 86 || profile_idc == 118 ||
+        profile_idc == 128 || profile_idc == 138 || profile_idc == 139 || profile_idc == 134 || profile_idc == 73) {
+        uint32_t chroma = read_ue();
+        if (chroma == 3) read_bits(1);
+        read_ue();
+        read_ue();
+        read_bits(1);
+        if (read_bits(1)) {
+            for (int k = 0; k < (chroma != 3 ? 8 : 12); k++) {
+                if (read_bits(1)) {
+                    int s = (k < 6 ? 16 : 64);
+                    int last = 8, next = 8;
+                    for (int j = 0; j < s; j++) {
+                        if (next != 0) {
+                            int delta = read_se();
+                            next = (last + delta + 256) % 256;
+                        }
+                        last = (next == 0 ? last : next);
+                    }
+                }
+            }
+        }
+    }
+    read_ue();
+    uint32_t poc_type = read_ue();
+    if (poc_type == 0) {
+        read_ue();
+    } else if (poc_type == 1) {
+        read_bits(1);
+        read_se(); read_se();
+        uint32_t cycle = read_ue();
+        for (uint32_t k = 0; k < cycle; k++) read_se();
+    }
+    read_ue();
+    read_bits(1);
+    uint32_t pic_w = read_ue() + 1;
+    uint32_t pic_h = read_ue() + 1;
+    uint32_t frame_mbs = read_bits(1);
+    if (!frame_mbs) read_bits(1);
+    read_bits(1);
+    int32_t w = int32_t(pic_w * 16);
+    int32_t h = int32_t((2 - frame_mbs) * pic_h * 16);
+    if (read_bits(1)) {
+        uint32_t cl = read_ue(), cr = read_ue(), ct = read_ue(), cb = read_ue();
+        w -= int32_t((cl + cr) * 2);
+        h -= int32_t((ct + cb) * 2);
+    }
+    double fps = -1.0;
+    if (read_bits(1)) { // vui_parameters_present_flag
+        if (read_bits(1)) { // aspect_ratio_info_present_flag
+            uint32_t aspect_ratio_idc = read_bits(8);
+            if (aspect_ratio_idc == 255) { read_bits(16); read_bits(16); }
+        }
+        if (read_bits(1)) read_bits(1);
+        if (read_bits(1)) {
+            read_bits(4);
+            if (read_bits(1)) read_bits(24);
+        }
+        if (read_bits(1)) { read_ue(); read_ue(); }
+        if (read_bits(1)) { // timing_info_present_flag
+            uint32_t num_units_in_tick = read_bits(32);
+            uint32_t time_scale = read_bits(32);
+            if (num_units_in_tick && time_scale) {
+                fps = double(time_scale) / (2.0 * double(num_units_in_tick));
+            }
+        }
+    }
+    if (w <= 0 || h <= 0) { w = 1280; h = 720; }
+    st<int32_t>(pw, w);
+    st<int32_t>(ph, h);
+    *reinterpret_cast<double*>(pfps) = fps;
+    log("movie: GetH264Propertires -> %dx%d @ %.2f fps", w, h, fps);
+    c.x[0] = 1;
+}
+
 }  // namespace
 
 NX_HLE("_ZN5movie12SetAllocatorEPFPvmmS0_EPFvS0_S0_EPFS0_S0_mS0_ES0_", SetAllocator);
@@ -1282,6 +1403,7 @@ NX_HLE("_ZNK5movie9MediaData10FindStringEPKcPS2_", MediaDataFindString);
 NX_HLE("_ZNK5movie6Buffer4SizeEv", BufferSize);
 NX_HLE("_ZNK5movie6Buffer6OffsetEv", BufferOffset);
 NX_HLE("_ZN5movie37GetH264NalUnitStartPositionAndNalSizeEPPhPmS1_S2_", GetH264NalUnitStartPositionAndNalSize);
+NX_HLE("_ZN5movie37GetH264PropertiresFromSeqParamSetDataEPKhmPiS2_Pd", GetH264PropertiresFromSeqParamSetData);
 NX_HLE("_ZN5movie9ExtractorC1ENS_13ContainerTypeE", ExtractorCtor);
 NX_HLE("_ZN5movie9ExtractorC1ENS_13ContainerTypeENS_9CacheSizeE", ExtractorCtor);
 // The vtable's entries (kExtractorVtable), in its order: subsdk0's _ZTVN5movie9ExtractorE.
@@ -1308,6 +1430,9 @@ NX_HLE("_ZN5movie6Buffer8SetRangeEii", BufferSetRange);
 NX_HLE("_ZNK5movie6Buffer4BaseEv", BufferBase);
 NX_HLE("_ZNK5movie6Buffer8CapacityEv", BufferCapacity);
 NX_HLE("_ZN5movie7DecoderC1ENS_11DecoderTypeENS_19DecoderOutputFormatENS_11DecoderModeEi", DecoderCtor);
+NX_HLE("_ZN5movie7DecoderC2ENS_11DecoderTypeENS_19DecoderOutputFormatENS_11DecoderModeEi", DecoderCtor);
+NX_HLE("_ZN5movie7DecoderC1ENS_11DecoderTypeENS_19DecoderOutputFormatE", DecoderCtor);
+NX_HLE("_ZN5movie7DecoderC2ENS_11DecoderTypeENS_19DecoderOutputFormatE", DecoderCtor);
 // The vtable's entries (kVtable), in its order: subsdk0's _ZTVN5movie7DecoderE.
 NX_HLE("movie::Decoder::~Decoder", DecoderDtor);
 NX_HLE("movie::Decoder::~Decoder (deleting)", DecoderDeletingDtor);
