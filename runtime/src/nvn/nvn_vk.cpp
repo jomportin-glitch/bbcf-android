@@ -355,12 +355,20 @@ bool make_swapchain() {
     VkSurfaceCapabilitiesKHR caps{};
     p_vkGetPhysicalDeviceSurfaceCapabilitiesKHR(g_physical, g_surface, &caps);
     VkExtent2D extent = caps.currentExtent;
-    if (extent.width == UINT32_MAX) {
+    log("nvn/vk: make_swapchain caps: currentExtent=%ux%u, min=%ux%u, max=%ux%u",
+        caps.currentExtent.width, caps.currentExtent.height,
+        caps.minImageExtent.width, caps.minImageExtent.height,
+        caps.maxImageExtent.width, caps.maxImageExtent.height);
+    if (extent.width == UINT32_MAX || extent.width == 0 || extent.height == 0) {
         uint32_t w = 0, h = 0;
         plat::window_size(w, h);
         extent = {w ? w : 1280, h ? h : 720};
+        log("nvn/vk: fallback extent -> %ux%u", extent.width, extent.height);
     }
-    if (!extent.width || !extent.height) return false;  // minimized
+    if (!extent.width || !extent.height) {
+        log("nvn/vk: extent is 0! cannot make swapchain");
+        return false;  // minimized
+    }
     VkSwapchainCreateInfoKHR ci{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
     ci.surface = g_surface;
     ci.minImageCount = std::max(caps.minImageCount, 3u);
@@ -704,7 +712,11 @@ void gpu_present(uint64_t texture, const int32_t* crop) {
     if (!init()) return;
     if (!async_gpu() || pipelined()) free_retired_images(async_gpu() ? frame_completed() : UINT64_MAX);
     if (plat::headless()) return present_headless(texture);
-    if (plat::window_minimized()) return;
+    if (plat::window_minimized()) {
+        static int min_log = 0;
+        if (min_log++ < 5) log("gpu_present: window_minimized is true! (gen=%llu, g_gen=%llu)", (unsigned long long)plat::window_generation(), (unsigned long long)g_window_gen);
+        return;
+    }
     if (plat::window_generation() != g_window_gen) {  // Android: a new window after home or the lock screen
         if (async_gpu()) frame_wait_all();
         p_vkDeviceWaitIdle(g_device);
@@ -714,7 +726,11 @@ void gpu_present(uint64_t texture, const int32_t* crop) {
         log("nvn/vk: new window: surface and swapchain re-made");
         if (!make_surface()) return;
     }
-    if (!g_swapchain && !make_swapchain()) return;
+    if (!g_swapchain && !make_swapchain()) {
+        static int sc_log = 0;
+        if (sc_log++ < 5) log("gpu_present: make_swapchain failed!");
+        return;
+    }
     uint32_t index = 0;
     VkSemaphore acquired = async_gpu() ? frame_acquire_semaphore() : g_acquired;
     VkResult r = p_vkAcquireNextImageKHR(g_device, g_swapchain, UINT64_MAX, acquired, VK_NULL_HANDLE, &index);

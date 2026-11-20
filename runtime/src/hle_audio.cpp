@@ -309,12 +309,36 @@ uint64_t renderer_vtable() {
             "_ZTVN2nn2sf6detail38ObjectImplFactoryWithStatefulAllocatorINS0_13InterfaceInfoINS_5audio6detail14IAudioRendererEE4_"
             "tABINS7_5_tO2NINS4_6server24AudioRendererManagerImpl17AudioRendererImplEE4typeES6_E4typeENS0_24StatefulAllocation"
             "PolicyINS0_16ExpHeapAllocatorEEEE6ObjectE");
-        // SDK 5.x (BlazBlue Central Fiction, etc.)
+        // SDK 5.x (BlazBlue Cross Tag Battle, etc. - no Ev)
+        if (!s)
+            s = find_symbol(
+                "_ZTVN2nn2sf6detail38ObjectImplFactoryWithStatefulAllocatorINS0_4impl6detail16ImplTemplateBaseINS_5audio6detail14"
+                "IAudioRendererES8_NS1_18EmplacedImplHolderINS6_6server24AudioRendererManagerImpl17AudioRendererImplEEESD_EENS0_24"
+                "StatefulAllocationPolicyINS0_16ExpHeapAllocatorEEEE6ObjectE");
+        // SDK 5.x (BlazBlue Central Fiction, etc. - with Ev)
         if (!s)
             s = find_symbol(
                 "_ZTVN2nn2sf6detail38ObjectImplFactoryWithStatefulAllocatorINS0_4impl6detail16ImplTemplateBaseINS_5audio6detail14"
                 "IAudioRendererES8_NS1_18EmplacedImplHolderINS6_6server24AudioRendererManagerImpl17AudioRendererImplEvEESD_EENS0_24"
                 "StatefulAllocationPolicyINS0_16ExpHeapAllocatorEEEE6ObjectE");
+        // General scan across loaded modules for the AudioRenderer Object vtable
+        if (!s) {
+            for (const auto& m : g_modules) {
+                if (!m.info) continue;
+                for (size_t k = 0; k < m.info->symbol_count; k++) {
+                    const char* n = m.info->symbols[k].name;
+                    if (n && std::strncmp(n, "_ZTV", 4) == 0 &&
+                        std::strstr(n, "IAudioRenderer") &&
+                        std::strstr(n, "AudioRendererImpl") &&
+                        std::strstr(n, "Object")) {
+                        s = m.base + m.info->symbols[k].value;
+                        log("audio: found renderer vtable by scan: %s at %s", n, describe(s).c_str());
+                        break;
+                    }
+                }
+                if (s) break;
+            }
+        }
         return s ? s : sdk_base() + kRendererVtable;
     }();
     return v;
@@ -327,6 +351,22 @@ uint64_t execute_rendering() {
         return s ? s : sdk_base() + kExecuteRendering;
     }();
     return f;
+}
+
+uint32_t render_system_offset() {
+    uint64_t fn = execute_rendering();
+    if (fn) {
+        for (int i = 0; i < 8; i++) {
+            uint32_t ins = ld<uint32_t>(fn + i * 4);
+            // add xd, x0, #imm (AArch64 encoding 0x91000000 | (imm << 10) | (rn << 5) | rd)
+            if ((ins & 0xFFC003E0u) == 0x91000000u) {
+                uint32_t imm = (ins >> 10) & 0xFFFu;
+                if ((ins >> 22) & 1) imm <<= 12;
+                if (imm >= 0x40 && imm <= 0x100) return imm;
+            }
+        }
+    }
+    return 0x60;
 }
 
 uint64_t find_renderer(uint64_t handle) {
@@ -445,24 +485,30 @@ void capture_device_sink(uint64_t proc) {  // proc: nn::audio::dsp::CommandListP
                 }
                 if (buffers && inputs && frames == kFrame) {
                     auto ch = [&](uint32_t k) {
-                        return reinterpret_cast<const int32_t*>(buffers + uint64_t(ld<int16_t>(cmd + idx_off + 2 * k)) * frames * 4);
+                        int idx = old_cmd ? int(ld<int8_t>(cmd + idx_off + k))
+                                          : int(ld<int16_t>(cmd + idx_off + 2 * k));
+                        return (idx >= 0) ? reinterpret_cast<const int32_t*>(buffers + uint64_t(idx) * frames * 4) : nullptr;
                     };
                     const int32_t* l = ch(0);
                     const int32_t* r = inputs > 1 ? ch(1) : l;
-                    // Six channels without the sdk's own downmix (FL FR FC LFE RL RR): fold them to stereo here.
-                    const int32_t *c = nullptr, *rl = nullptr, *rr = nullptr;
-                    if (inputs >= 6 && !downmixed) c = ch(2), rl = ch(4), rr = ch(5);
-                    RenderLock lk(g_render.lock);
-                    for (int s = 0; s < kFrame; s++) {
-                        int64_t a = l[s], b = r[s];
-                        if (c) {
-                            a += (int64_t(c[s]) + rl[s]) * 707 / 1000;
-                            b += (int64_t(c[s]) + rr[s]) * 707 / 1000;
+                    if (!l) l = r;
+                    if (!r) r = l;
+                    if (l) {
+                        // Six channels without the sdk's own downmix (FL FR FC LFE RL RR): fold them to stereo here.
+                        const int32_t *c = nullptr, *rl = nullptr, *rr = nullptr;
+                        if (inputs >= 6 && !downmixed) c = ch(2), rl = ch(4), rr = ch(5);
+                        RenderLock lk(g_render.lock);
+                        for (int s = 0; s < kFrame; s++) {
+                            int64_t a = l[s], b = r[s];
+                            if (c && rl && rr) {
+                                a += (int64_t(c[s]) + rl[s]) * 707 / 1000;
+                                b += (int64_t(c[s]) + rr[s]) * 707 / 1000;
+                            }
+                            g_render.mix[2 * s] += int32_t(std::clamp<int64_t>(a, INT32_MIN, INT32_MAX));
+                            g_render.mix[2 * s + 1] += int32_t(std::clamp<int64_t>(b, INT32_MIN, INT32_MAX));
                         }
-                        g_render.mix[2 * s] += int32_t(std::clamp<int64_t>(a, INT32_MIN, INT32_MAX));
-                        g_render.mix[2 * s + 1] += int32_t(std::clamp<int64_t>(b, INT32_MIN, INT32_MAX));
+                        g_render.mixed = true;
                     }
-                    g_render.mixed = true;
                 }
             }
         }
@@ -676,13 +722,14 @@ void OpenAudioRenderer(CPU& c) {
     // opens the renderer in the automatic mode, where the ADSP renders on its own. Our 5 ms thread is that ADSP, so
     // the renderer is switched to manual/CPU; otherwise every call failed with 0x40299 and nothing was ever rendered
     // (streamed music never advanced, and the opening cutscene waited for it forever).
-    uint64_t system = impl + 0x60;
+    const uint32_t sys_off = render_system_offset();
+    uint64_t system = impl + sys_off;
     const uint32_t exec_off =
         ldr_w0_offset("_ZNK2nn5audio6server17AudioRenderSystem16GetExecutionModeEv", 0x2d0);
     const uint32_t dev_off =
         ldr_w0_offset("_ZNK2nn5audio6server17AudioRenderSystem18GetRenderingDeviceEv", 0x2d4);
-    log("audio: execution mode (+0x%x) %u, rendering device (+0x%x) %u -> 1, 1", exec_off,
-        ld<uint32_t>(system + exec_off), dev_off, ld<uint32_t>(system + dev_off));
+    log("audio: render system (+0x%x), execution mode (+0x%x) %u, rendering device (+0x%x) %u -> 1, 1", sys_off,
+        exec_off, ld<uint32_t>(system + exec_off), dev_off, ld<uint32_t>(system + dev_off));
     st<uint32_t>(system + exec_off, 1);
     st<uint32_t>(system + dev_off, 1);
     {

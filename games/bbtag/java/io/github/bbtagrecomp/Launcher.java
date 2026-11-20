@@ -804,6 +804,8 @@ public class Launcher extends Activity {
         for (String k : new String[] {"RENDER_SCALE", "NX_ANISO_MAX", "NX_LOD_BIAS", "NX_SHADOWS"}) config.remove(k);
         // BBTAG's logic counts frames (fighting game): always 60 fps.
         config.put("NX_FPS_CAP", "60");
+        config.put("NX_STAGING_RING", "1");
+        config.put("NX_UPLOAD_RING_MB", "128");
         final String preset = config.get("GRAPHICS");
         if ("low".equals(preset)) config.put("NX_LOD_BIAS", "1");
         else if ("medium".equals(preset)) config.put("NX_LOD_BIAS", "0.5");

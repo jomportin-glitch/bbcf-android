@@ -325,12 +325,25 @@ void QueueWaitSync(CPU& c) { c.x[0] = 1; }  // NVNboolean (NVNqueue*, const NVNs
 void WindowInitialize(CPU& c) {  // NVNboolean (NVNwindow*, const NVNwindowBuilder*)
     uint64_t guest = c.x[0], builder = c.x[1];
     auto& w = make<Window>(guest);
-    int n = int(driver(c, "nvnWindowBuilderGetNumTextures", {builder}));
-    for (int k = 0; k < n; k++) w.textures.push_back(driver(c, "nvnWindowBuilderGetTexture", {builder, uint64_t(k)}));
-    w.active = int(driver(c, "nvnWindowBuilderGetNumActiveTextures", {builder}));
-    if (w.active <= 0 || w.active > n) w.active = n;
+    // NVNwindowBuilder struct layout (NintendoSDK):
+    // +0x00: NVNdevice* device
+    // +0x08: int32_t numTextures (set by nvnWindowBuilderSetTextures)
+    // +0x10: const NVNtexture* const* textures
+    // +0x18: void* nativeWindow (set by nvnWindowBuilderSetNativeWindow)
+    // +0x20: int32_t presentIntervalMinus1 (set by nvnWindowBuilderSetPresentInterval)
+    int n = ld<int32_t>(builder + 8);
+    uint64_t textures_ptr = ld<uint64_t>(builder + 16);
+    if (n > 0 && textures_ptr) {
+        for (int k = 0; k < n; k++) {
+            uint64_t tex = ld<uint64_t>(textures_ptr + k * 8);
+            w.textures.push_back(tex);
+        }
+    }
+    w.active = n > 0 ? n : 1;
     w.interval = int(driver(c, "nvnWindowBuilderGetPresentInterval", {builder}));
-    log("nvn: window %llx: %d textures (%d active), present interval %d", (unsigned long long)guest, n, w.active, w.interval);
+    if (w.interval <= 0) w.interval = 1;
+    log("nvn: window %llx: %d textures (%d active), present interval %d", (unsigned long long)guest,
+        int(w.textures.size()), w.active, w.interval);
     c.x[0] = 1;
 }
 
@@ -612,7 +625,7 @@ uint64_t pace_present(int interval) {
     if (++presents % 600 == 0)
         log("nvn: %llu of the last 600 presents at interval >= 2", (unsigned long long)at2), at2 = 0, log_wait_sites();
     uint64_t period = uint64_t(interval) * display_period_ns();
-    next = (next > now || now - next < period ? next : now) + period;
+    next = (next > now ? next : now) + period;
     return late;
 }
 
@@ -635,18 +648,27 @@ void QueuePresentTexture(CPU& c) {
         static int next_slot = 0;
         const bool skipped = g_skip_next.load(std::memory_order_relaxed);
         worker_wait(queued[next_slot]);
-        if (int(c.x[2]) >= 0 && size_t(c.x[2]) < w->textures.size()) {
-            uint64_t texture = w->textures[size_t(c.x[2])];
+        if (!w->textures.empty()) {
+            size_t idx = size_t(c.x[2]) < w->textures.size() ? size_t(c.x[2]) : (size_t(c.x[2]) % w->textures.size());
+            uint64_t texture = w->textures[idx];
             std::array<int32_t, 4> crop{w->crop[0], w->crop[1], w->crop[2], w->crop[3]};
             if (skipped)
                 g_frames_skipped++;
             else
                 queued[next_slot] = worker_run([texture, crop] { gpu_present(texture, crop.data()); });
             next_slot ^= 1;
+        } else {
+            static int no_tex_log = 0;
+            if (no_tex_log++ < 5) log("nvn: QueuePresentTexture: window %llx has 0 textures!", (unsigned long long)c.x[1]);
         }
         const uint64_t late = pace_present(w->interval);
         const int mode = frameskip_mode();
-        g_skip_next = mode == 2 ? !skipped : mode == 1 && !skipped && late > display_period_ns() / 8;
+        static const uint64_t skip_threshold = []() -> uint64_t {
+            const char* e = std::getenv("NX_FRAMESKIP_THRESHOLD_MS");
+            if (e && std::atoi(e) > 0) return uint64_t(std::atoi(e)) * 1000000ull;
+            return display_period_ns() / 3;  // ~5.5 ms late (frame period > 22.2 ms, < 45 fps)
+        }();
+        g_skip_next = mode == 2 ? !skipped : mode == 1 && !skipped && late > skip_threshold;
     }
     work_from = plat::monotonic_ns();
     uint64_t n = ++g_presents;

@@ -68,9 +68,15 @@ void game::after_init() {
 #if defined(_WIN32)
     if (!std::getenv("NX_ORIGIN_MODE")) _putenv_s("NX_ORIGIN_MODE", "0");
     if (!std::getenv("NX_BUFFER_CACHE")) _putenv_s("NX_BUFFER_CACHE", "1");
+    if (!std::getenv("NX_FRAMESKIP")) _putenv_s("NX_FRAMESKIP", "1");
+    if (!std::getenv("NX_STAGING_RING")) _putenv_s("NX_STAGING_RING", "1");
+    if (!std::getenv("NX_UPLOAD_RING_MB")) _putenv_s("NX_UPLOAD_RING_MB", "128");
 #else
     setenv("NX_ORIGIN_MODE", "0", 0);
     setenv("NX_BUFFER_CACHE", "1", 0);
+    setenv("NX_FRAMESKIP", "1", 0);
+    setenv("NX_STAGING_RING", "1", 0);
+    setenv("NX_UPLOAD_RING_MB", "128", 0);
 #endif
 }
 
