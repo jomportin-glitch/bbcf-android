@@ -18,6 +18,9 @@ if ($cmakeDir) { $env:PATH = "$($cmakeDir.FullName)\bin;$env:PATH" }
 $ndk = if (Test-Path "$sdk\ndk\28.2.13676358") { "$sdk\ndk\28.2.13676358" } else { (Get-ChildItem "$sdk\ndk" -Directory -ErrorAction SilentlyContinue | Sort-Object Name | Select-Object -Last 1).FullName }
 $bt = if (Test-Path "$sdk\build-tools\35.0.0") { "$sdk\build-tools\35.0.0" } else { (Get-ChildItem "$sdk\build-tools" -Directory -ErrorAction SilentlyContinue | Sort-Object Name | Select-Object -Last 1).FullName }
 $jar = if (Test-Path "$sdk\platforms\android-35\android.jar") { "$sdk\platforms\android-35\android.jar" } else { (Get-ChildItem "$sdk\platforms\android-*\android.jar" -ErrorAction SilentlyContinue | Sort-Object FullName | Select-Object -Last 1).FullName }
+if (-not $env:VULKAN_SDK -and (Test-Path "$root\private\third_party\Vulkan-Headers-1.4.357")) {
+    $env:VULKAN_SDK = "$root\private\third_party\Vulkan-Headers-1.4.357"
+}
 # Hades keeps the layout from before there were other games (private\apk, private\ba).
 $priv = if ($Game -eq "hades") { "$root\private" } else { "$root\private\$Game" }
 $out = if ($Nce) { "$priv\apk_nce" } else { "$priv\apk" }
@@ -35,7 +38,7 @@ foreach ($abi in $abiList) {
     }
     if ($Release) { cmake -B $build -DNX_RELEASE=ON | Out-Null }
     $targets = @($Game)
-    if (($Game -eq "p5r" -or $Game -eq "p4g" -or $Game -eq "p4au" -or $Game -eq "bbcf") -and $abi -eq "arm64-v8a") {
+    if (($Game -eq "p5r" -or $Game -eq "p4g" -or $Game -eq "p4au" -or $Game -eq "bbcf" -or $Game -eq "bbtag") -and $abi -eq "arm64-v8a") {
         $harness = "$root\private\build\spirv_harness_android\libspirvharness.so"
         if (-not (Test-Path $harness)) {
             throw "missing $harness"

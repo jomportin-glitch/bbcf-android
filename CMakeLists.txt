@@ -216,6 +216,8 @@ endif()
 # Vulkan headers (the same registry version tools/gen_vk.py generated from). The loader comes with the GPU driver.
 if(DEFINED ENV{VULKAN_SDK})
     set(NX_VULKAN_SDK "$ENV{VULKAN_SDK}" CACHE PATH "Vulkan SDK")
+elseif(EXISTS "${CMAKE_SOURCE_DIR}/private/third_party/Vulkan-Headers-1.4.357")
+    set(NX_VULKAN_SDK "${CMAKE_SOURCE_DIR}/private/third_party/Vulkan-Headers-1.4.357" CACHE PATH "Vulkan SDK")
 else()
     set(NX_VULKAN_SDK "C:/VulkanSDK/1.4.357.0" CACHE PATH "Vulkan SDK")
 endif()
@@ -226,7 +228,8 @@ if(ANDROID)
     add_library(${NX_GAME} SHARED ${NX_RUNTIME_SOURCES} runtime/src/platform_android.cpp
         runtime/src/platform_android_input.cpp runtime/src/platform_android_audio.cpp runtime/src/memguard_android.cpp
         "${GLUE}/android_native_app_glue.c")
-    target_include_directories(${NX_GAME} PRIVATE runtime/include runtime/src "${NX_IMPORTER_DIR}" "${NX_GAME_DIR}" "${NX_VULKAN_SDK}/Include" "${GLUE}")
+    target_include_directories(${NX_GAME} PRIVATE runtime/include runtime/src "${NX_IMPORTER_DIR}" "${NX_GAME_DIR}"
+        "${NX_VULKAN_SDK}/Include" "${NX_VULKAN_SDK}/include" "${GLUE}")
     # Our ANativeActivity_onCreate (platform_android.cpp) runs first, on the UI thread, then calls the glue's.
     set_source_files_properties("${GLUE}/android_native_app_glue.c" PROPERTIES
         COMPILE_DEFINITIONS "ANativeActivity_onCreate=glue_ANativeActivity_onCreate")
@@ -324,6 +327,16 @@ if(ANDROID AND (NX_GAME STREQUAL "bbcf" OR NX_GAME STREQUAL "bbcfimport"))
     target_compile_options(bbcfimport PRIVATE -O2 -fvisibility=hidden -march=armv8-a+crypto)
     target_link_libraries(bbcfimport PRIVATE log dl z)
     target_link_options(bbcfimport PRIVATE -Wl,-z,max-page-size=16384)
+endif()
+
+# BlazBlue Cross Tag Battle import on the phone (games/bbtag/import, ImportActivity)
+if(ANDROID AND (NX_GAME STREQUAL "bbtag" OR NX_GAME STREQUAL "bbtagimport"))
+    add_library(bbtagimport SHARED games/bbtag/import/bbtag_import_jni.cpp games/bbtag/import/bbtag_shaders.cpp
+        "${NX_IMPORTER_DIR}/nximport.cpp" "${NX_IMPORTER_DIR}/nxcrypto.cpp")
+    target_include_directories(bbtagimport PRIVATE "${NX_IMPORTER_DIR}" games/bbtag/import runtime/include)
+    target_compile_options(bbtagimport PRIVATE -O2 -fvisibility=hidden -march=armv8-a+crypto)
+    target_link_libraries(bbtagimport PRIVATE log dl z)
+    target_link_options(bbtagimport PRIVATE -Wl,-z,max-page-size=16384)
 endif()
 
 
