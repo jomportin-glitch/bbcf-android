@@ -243,7 +243,7 @@ VkRenderPass compatible_render_pass(uint32_t count, const VkFormat* colors, VkFo
 void begin_render_pass(VkCommandBuffer cb, uint32_t count, const VkFormat* formats,
                        const VkRenderingAttachmentInfo* colors, VkFormat depth_format,
                        const VkRenderingAttachmentInfo& depth, const VkRenderingAttachmentInfo& stencil,
-                       VkExtent2D extent);
+                       VkExtent2D extent, VkExtent2D render_area);
 void forget_framebuffers(VkImageView view);
 void render_pass_log();
 void pass_end_only(VkCommandBuffer cb, int reason);  // draw_end_rendering without the pending clears

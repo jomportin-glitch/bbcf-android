@@ -3,6 +3,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <unordered_map>
+#if defined(__aarch64__) && (defined(__ANDROID__) || defined(__linux__))
+#include <arm_acle.h>
+#include <sys/auxv.h>
+#endif
 
 #include "nvn_pipeline.h"
 
@@ -76,7 +80,47 @@ VkSampler sampler_for(const SamplerInfo& s, bool shadow, bool biased) {
 // ---- pitch-linear texture contents (moved from nvn_pipeline.cpp) ------------------------------------------------
 
 // Four independent lanes: one multiply chain ran at ~1 byte per cycle (Wonder's 16 MB glyph cache: ~5 ms).
+#if defined(__aarch64__) && (defined(__ANDROID__) || defined(__linux__))
+namespace {
+__attribute__((target("crc"))) uint64_t hash_memory_crc32(const uint8_t* p, uint64_t size) {
+    uint32_t c0 = 0x9E3779B9u, c1 = 0x85EBCA6Bu, c2 = 0xC2B2AE35u, c3 = 0x27D4EB2Fu;
+    uint64_t off = 0;
+    for (; off + 32 <= size; off += 32) {
+        uint64_t v0, v1, v2, v3;
+        std::memcpy(&v0, p + off, 8);
+        std::memcpy(&v1, p + off + 8, 8);
+        std::memcpy(&v2, p + off + 16, 8);
+        std::memcpy(&v3, p + off + 24, 8);
+        c0 = __crc32cd(c0, v0);
+        c1 = __crc32cd(c1, v1);
+        c2 = __crc32cd(c2, v2);
+        c3 = __crc32cd(c3, v3);
+    }
+    for (; off + 8 <= size; off += 8) {
+        uint64_t v;
+        std::memcpy(&v, p + off, 8);
+        c0 = __crc32cd(c0, v);
+    }
+    uint64_t lo = uint64_t(c0) ^ (uint64_t(c2) * 0x9E3779B1ull);
+    uint64_t hi = uint64_t(c1) ^ (uint64_t(c3) * 0x85EBCA77ull);
+    uint64_t r = (hi << 32) ^ lo ^ size;
+    r ^= r >> 33;
+    r *= 0xff51afd7ed558ccdull;
+    r ^= r >> 33;
+    return r;
+}
+
+bool has_arm_crc32() {
+    static const bool ok = (getauxval(AT_HWCAP) & (1ul << 7)) != 0;  // HWCAP_CRC32
+    return ok;
+}
+}  // namespace
+#endif
+
 uint64_t hash_memory(const uint8_t* p, uint64_t size) {
+#if defined(__aarch64__) && (defined(__ANDROID__) || defined(__linux__))
+    if (has_arm_crc32()) return hash_memory_crc32(p, size);
+#endif
     uint64_t h[4] = {0x9E3779B97F4A7C15ull, 1, 2, 3}, n = size / 32;
     const uint64_t* w = reinterpret_cast<const uint64_t*>(p);
     for (uint64_t k = 0; k < n; k++)

@@ -64,16 +64,22 @@ NX_HLE("glslcGetVersion", glslc_nop);
 void game::after_init() {
     // ArcSys engine defaults to NVN's lower-left window origin (0) unless the game calls nvnDeviceSetWindowOriginMode
     // explicitly (nvn_device.cpp updates dynamically if called). Buffer cache across submits keeps repeated 2D/3D
-    // fighting-game vertex uploads resident on the GPU.
+    // fighting-game vertex uploads resident on the GPU. BBTAG never binds storage images: NX_IMAGE_STORAGE=0 keeps
+    // Adreno's UBWC framebuffer compression active (~23% faster GPU on Adreno 610). Dedicated replay thread
+    // (NX_REPLAY_THREAD=1) overlaps NVN replay with game logic across big cores during 2v2 fights without extra passes.
 #if defined(_WIN32)
     if (!std::getenv("NX_ORIGIN_MODE")) _putenv_s("NX_ORIGIN_MODE", "0");
     if (!std::getenv("NX_BUFFER_CACHE")) _putenv_s("NX_BUFFER_CACHE", "1");
+    if (!std::getenv("NX_IMAGE_STORAGE")) _putenv_s("NX_IMAGE_STORAGE", "0");
+    if (!std::getenv("NX_REPLAY_THREAD")) _putenv_s("NX_REPLAY_THREAD", "1");
     if (!std::getenv("NX_FRAMESKIP")) _putenv_s("NX_FRAMESKIP", "1");
     if (!std::getenv("NX_STAGING_RING")) _putenv_s("NX_STAGING_RING", "1");
     if (!std::getenv("NX_UPLOAD_RING_MB")) _putenv_s("NX_UPLOAD_RING_MB", "128");
 #else
     setenv("NX_ORIGIN_MODE", "0", 0);
     setenv("NX_BUFFER_CACHE", "1", 0);
+    setenv("NX_IMAGE_STORAGE", "0", 0);
+    setenv("NX_REPLAY_THREAD", "1", 0);
     setenv("NX_FRAMESKIP", "1", 0);
     setenv("NX_STAGING_RING", "1", 0);
     setenv("NX_UPLOAD_RING_MB", "128", 0);

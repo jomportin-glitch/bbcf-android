@@ -114,7 +114,7 @@ VkRenderPass compatible_render_pass(uint32_t count, const VkFormat* colors, VkFo
 void begin_render_pass(VkCommandBuffer cb, uint32_t count, const VkFormat* formats,
                        const VkRenderingAttachmentInfo* colors, VkFormat depth_format,
                        const VkRenderingAttachmentInfo& depth, const VkRenderingAttachmentInfo& stencil,
-                       VkExtent2D extent) {
+                       VkExtent2D extent, VkExtent2D render_area) {
     count = count > 8 ? 8 : count;
     VkFormat fmt[8];
     uint32_t loads[10] = {};  // load operation + 1 (0: the compatible variant's LOAD)
@@ -152,7 +152,7 @@ void begin_render_pass(VkCommandBuffer cb, uint32_t count, const VkFormat* forma
     VkRenderPassBeginInfo bi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
     bi.renderPass = rp;
     bi.framebuffer = fb;
-    bi.renderArea = {{0, 0}, extent};
+    bi.renderArea = {{0, 0}, render_area.width && render_area.height ? render_area : extent};
     bi.clearValueCount = n;
     bi.pClearValues = clears;
     p_vkCmdBeginRenderPass(cb, &bi, VK_SUBPASS_CONTENTS_INLINE);

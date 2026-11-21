@@ -1068,6 +1068,26 @@ GpuImage* ensure_contents(VkCommandBuffer cb, uint64_t texture) {
     return img;
 }
 
+void preupload_flushed_textures(VkCommandBuffer cb) {
+    static const bool off = [] {
+        const char* e = std::getenv("NX_PREUPLOAD_FLUSHED");
+        return e && e[0] == '0';
+    }();
+    if (off) return;
+    std::vector<uint64_t> list = take_flushed_textures();
+    if (list.empty()) return;
+    std::sort(list.begin(), list.end());
+    list.erase(std::unique(list.begin(), list.end()), list.end());
+    for (uint64_t guest : list) {
+        Texture* t = get<Texture>(guest);
+        if (!t || !t->image || t->image->rendered) continue;
+        if (t->watched.load(std::memory_order_acquire)) check_linear_content(*t);
+        if (!t->dirty.load(std::memory_order_acquire) && !t->has_writes.load(std::memory_order_acquire)) continue;
+        if (GpuImage* img = ensure_contents(cb, guest); img && !img->rendered)
+            transition(cb, *img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    }
+}
+
 VkImageView sampled_view(VkCommandBuffer cb, uint64_t texture, const ImageShape& shape, const ViewInfo* view,
                          VkImageLayout* layout) {
     *layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;

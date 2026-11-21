@@ -61,10 +61,41 @@ const uint32_t kVertex[] = {
     0x0000002d, 0x0000002b, 0x000100fd, 0x00010038,
 };
 
-// The picture and the touch controls: tools/shaders/present/present.frag (+ overlay.glsl), kFragment.
+// The picture and the touch controls: tools/shaders/present/present.frag + overlay.vert/frag.
 #include "nvn_present_spirv.inc"
 
-constexpr size_t kOverlayMax = 32;  // Overlay.shape[32] in tools/shaders/present/overlay.glsl
+constexpr size_t kOverlayMax = 32;  // Overlay.shapes[32] in tools/shaders/present/overlay.vert
+
+struct OverlayShapeGpu {
+    float geom[4];     // x, y, radius, alpha
+    uint32_t glyphs[4];  // g1_lo30, g2_lo30, g1_r6 | (g2_r6<<5) | (has_g1<<10) | (has_g2<<11), 0
+};
+
+// Same 25 5x7 glyphs as tools/shaders/present/overlay.glsl (0 none, 1..14 controls, 15..24 digits 0..9).
+constexpr uint8_t kOverlayFont[25][7] = {
+    {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}, {0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11},
+    {0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E}, {0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11},
+    {0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04}, {0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F},
+    {0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11}, {0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F},
+    {0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00}, {0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00},
+    {0x00, 0x00, 0x04, 0x0E, 0x1F, 0x00, 0x00}, {0x00, 0x00, 0x1F, 0x0E, 0x04, 0x00, 0x00},
+    {0x00, 0x02, 0x06, 0x0E, 0x06, 0x02, 0x00}, {0x00, 0x08, 0x0C, 0x0E, 0x0C, 0x08, 0x00},
+    {0x1E, 0x01, 0x01, 0x0E, 0x01, 0x01, 0x1E}, {0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E},
+    {0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E}, {0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F},
+    {0x1F, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0E}, {0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02},
+    {0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E}, {0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E},
+    {0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08}, {0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E},
+    {0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C},
+};
+
+uint32_t pack_glyph_lo30(uint32_t g) {
+    if (g == 0 || g >= 25) return 0;
+    uint32_t v = 0;
+    for (uint32_t r = 0; r < 6; r++) v |= uint32_t(kOverlayFont[g][r] & 31u) << (r * 5u);
+    return v;
+}
+
+uint32_t pack_glyph_hi5(uint32_t g) { return (g > 0 && g < 25) ? uint32_t(kOverlayFont[g][6] & 31u) : 0; }
 
 struct Push {
     float rot[4], off[4], box[4], crop[4];
@@ -78,6 +109,7 @@ struct Pass {
     VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
     VkPipelineLayout layout = VK_NULL_HANDLE;
     VkPipeline pipeline = VK_NULL_HANDLE;
+    VkPipeline overlay_pipeline = VK_NULL_HANDLE;
     VkSampler sampler = VK_NULL_HANDLE;
     std::vector<VkImageView> views;
     std::vector<VkFramebuffer> framebuffers;
@@ -169,10 +201,11 @@ void destroy_targets() {
     g.inter_memory = VK_NULL_HANDLE, g.inter_w = g.inter_h = 0;
 }
 
-// A full-target triangle drawn with the fragment shader `code` in render pass `pass` (g.layout).
-bool build_pipeline(VkRenderPass pass, const uint32_t* code, size_t bytes, VkPipeline* out) {
+// A triangle/quad pipeline drawn with vertex shader `vs_code` and fragment shader `fs_code` in render pass `pass` (g.layout).
+bool build_pipeline(VkRenderPass pass, const uint32_t* vs_code, size_t vs_bytes, const uint32_t* fs_code,
+                    size_t fs_bytes, bool premul_blend, VkPipeline* out) {
     VkDevice d = vk_device();
-    VkShaderModule vs = module(kVertex, sizeof kVertex), fs = module(code, bytes);
+    VkShaderModule vs = module(vs_code, vs_bytes), fs = module(fs_code, fs_bytes);
     VkPipelineShaderStageCreateInfo stages[2] = {{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO},
                                                  {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}};
     stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT, stages[0].module = vs, stages[0].pName = "main";
@@ -188,6 +221,15 @@ bool build_pipeline(VkRenderPass pass, const uint32_t* code, size_t bytes, VkPip
     ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
     VkPipelineColorBlendAttachmentState blend{};
     blend.colorWriteMask = 0xF;
+    if (premul_blend) {
+        blend.blendEnable = VK_TRUE;
+        blend.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
+        blend.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        blend.colorBlendOp = VK_BLEND_OP_ADD;
+        blend.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+        blend.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        blend.alphaBlendOp = VK_BLEND_OP_ADD;
+    }
     VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
     cb.attachmentCount = 1, cb.pAttachments = &blend;
     VkDynamicState dyn[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
@@ -202,6 +244,10 @@ bool build_pipeline(VkRenderPass pass, const uint32_t* code, size_t bytes, VkPip
     p_vkDestroyShaderModule(d, vs, nullptr);
     p_vkDestroyShaderModule(d, fs, nullptr);
     return r == VK_SUCCESS;
+}
+
+bool build_pipeline(VkRenderPass pass, const uint32_t* code, size_t bytes, VkPipeline* out) {
+    return build_pipeline(pass, kVertex, sizeof kVertex, code, bytes, false, out);
 }
 
 // FSR's render pass (RGBA16F, left readable by the main pass) and the two pipelines.
@@ -273,20 +319,22 @@ bool make_pipeline(VkFormat format) {
     if (p_vkCreateSampler(d, &si, nullptr, &g.sampler) != VK_SUCCESS) return false;
     VkDescriptorSetLayoutBinding b[2] = {
         {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, &g.sampler},
-        {1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
+        {1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
     VkDescriptorSetLayoutCreateInfo dli{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
     dli.bindingCount = 2, dli.pBindings = b;
     if (p_vkCreateDescriptorSetLayout(d, &dli, nullptr, &g.set_layout) != VK_SUCCESS) return false;
-    VkPushConstantRange push{VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(Push)};
+    VkPushConstantRange push{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(Push)};
     VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     pli.setLayoutCount = 1, pli.pSetLayouts = &g.set_layout;
     pli.pushConstantRangeCount = 1, pli.pPushConstantRanges = &push;
     if (p_vkCreatePipelineLayout(d, &pli, nullptr, &g.layout) != VK_SUCCESS) return false;
 
-    VkResult ok = build_pipeline(g.render_pass, kFragment, sizeof kFragment, &g.pipeline) ? VK_SUCCESS : VK_ERROR_UNKNOWN;
-    if (ok == VK_SUCCESS && fsr_on() && !make_fsr()) log("nvn/vk: FSR unavailable: plain scaling");
+    bool ok = build_pipeline(g.render_pass, kFragment, sizeof kFragment, &g.pipeline) &&
+              build_pipeline(g.render_pass, kOverlayVertex, sizeof kOverlayVertex, kOverlayFragment,
+                             sizeof kOverlayFragment, true, &g.overlay_pipeline);
+    if (ok && fsr_on() && !make_fsr()) log("nvn/vk: FSR unavailable: plain scaling");
     g.format = format;
-    return ok == VK_SUCCESS;
+    return ok;
 }
 
 }  // namespace
@@ -313,8 +361,9 @@ bool present_pass_targets(VkFormat format, const std::vector<VkImage>& images, V
     if (g.format != format && g.pipeline) {  // a new swapchain format: a new render pass and pipeline
         VkDevice d = vk_device();
         p_vkDestroyPipeline(d, g.pipeline, nullptr);
+        if (g.overlay_pipeline) p_vkDestroyPipeline(d, g.overlay_pipeline, nullptr);
         p_vkDestroyRenderPass(d, g.render_pass, nullptr);
-        g.pipeline = VK_NULL_HANDLE, g.render_pass = VK_NULL_HANDLE;
+        g.pipeline = g.overlay_pipeline = VK_NULL_HANDLE, g.render_pass = VK_NULL_HANDLE;
         if (g.easu) p_vkDestroyPipeline(d, g.easu, nullptr);
         if (g.rcas) p_vkDestroyPipeline(d, g.rcas, nullptr);
         if (g.easu_pass) p_vkDestroyRenderPass(d, g.easu_pass, nullptr);
@@ -353,10 +402,11 @@ bool present_pass_record(VkCommandBuffer cb, GpuImage& src, const int32_t* crop,
     // the slot is retired): nothing a frame still in flight reads is written. Per swapchain image they were not safe
     // (MAILBOX can hand an image back before the frame that last drew into it finished; review of DEBUG-2.md #88).
     VkDescriptorSet set = descriptor_set(g.set_layout);
-    Upload ubo = upload_alloc(sizeof(float) * 4 * kOverlayMax, 256);
-    std::memset(ubo.ptr, 0, sizeof(float) * 4 * kOverlayMax);
+    constexpr size_t kOverlayBytes = sizeof(OverlayShapeGpu) * kOverlayMax;
+    Upload ubo = upload_alloc(kOverlayBytes, 256);
+    std::memset(ubo.ptr, 0, kOverlayBytes);
     VkDescriptorImageInfo ii{g.sampler, src.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-    VkDescriptorBufferInfo bi{ubo.buffer, ubo.offset, sizeof(float) * 4 * kOverlayMax};
+    VkDescriptorBufferInfo bi{ubo.buffer, ubo.offset, kOverlayBytes};
     VkWriteDescriptorSet w[2] = {{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}};
     w[0].dstSet = set, w[0].descriptorCount = 1, w[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     w[0].pImageInfo = &ii;
@@ -416,15 +466,25 @@ bool present_pass_record(VkCommandBuffer cb, GpuImage& src, const int32_t* crop,
         uint32_t label = (plat::kGlyphDigit0 + v / 10) | (plat::kGlyphDigit0 + v % 10) << 5;
         shapes[count++] = {0.20f, 0.05f, 0.035f, 0.0f, label};
     }
-    auto* dst = reinterpret_cast<float*>(ubo.ptr);
-    for (size_t k = 0; k < count; k++)
-        dst[4 * k] = shapes[k].x, dst[4 * k + 1] = shapes[k].y, dst[4 * k + 2] = shapes[k].r,
-        dst[4 * k + 3] = std::clamp(shapes[k].alpha, 0.0f, 1.0f) + 4.0f * float(shapes[k].label);  // overlay.glsl
+    auto* dst = reinterpret_cast<OverlayShapeGpu*>(ubo.ptr);
+    for (size_t k = 0; k < count; k++) {
+        uint32_t g1 = shapes[k].label & 31u, g2 = (shapes[k].label >> 5u) & 31u;
+        dst[k].geom[0] = shapes[k].x;
+        dst[k].geom[1] = shapes[k].y;
+        dst[k].geom[2] = shapes[k].r;
+        dst[k].geom[3] = std::clamp(shapes[k].alpha, 0.0f, 1.0f);
+        dst[k].glyphs[0] = pack_glyph_lo30(g1);
+        dst[k].glyphs[1] = pack_glyph_lo30(g2);
+        dst[k].glyphs[2] = pack_glyph_hi5(g1) | (pack_glyph_hi5(g2) << 5u) | ((g1 != 0u) ? 1024u : 0u) |
+                           ((g2 != 0u) ? 2048u : 0u);
+        dst[k].glyphs[3] = 0;
+    }
     p.off[2] = float(count), p.off[3] = tw / th;
 
     // FSR 1: upscale the shown part into `inter` (the picture's size on the target), then sharpen it in the main pass.
     uint32_t out_w = uint32_t(bw * tw + 0.5f), out_h = uint32_t(bh * th + 0.5f);
     VkDescriptorSet rcas_set = VK_NULL_HANDLE;
+    constexpr VkShaderStageFlags kPushStages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
     if (g.easu && g.rcas && r == 0 && out_w > cw * 1.01f && out_h > ch * 1.01f && fsr_inter(out_w, out_h)) {
         if (!g.fsr_logged)
             log("nvn/vk: FSR 1: %.0fx%.0f -> %ux%u (sharpness %.2f stops)", cw, ch, out_w, out_h, fsr_sharpness()),
@@ -442,7 +502,7 @@ bool present_pass_record(VkCommandBuffer cb, GpuImage& src, const int32_t* crop,
         p_vkCmdSetScissor(cb, 0, 1, &es);
         p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g.easu);
         p_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g.layout, 0, 1, &set, 0, nullptr);
-        p_vkCmdPushConstants(cb, g.layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof e, &e);
+        p_vkCmdPushConstants(cb, g.layout, kPushStages, 0, sizeof e, &e);
         p_vkCmdDraw(cb, 3, 1, 0, 0);
         p_vkCmdEndRenderPass(cb);
         rcas_set = descriptor_set(g.set_layout);
@@ -464,8 +524,12 @@ bool present_pass_record(VkCommandBuffer cb, GpuImage& src, const int32_t* crop,
     p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, rcas_set ? g.rcas : g.pipeline);
     VkDescriptorSet main_set = rcas_set ? rcas_set : set;
     p_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g.layout, 0, 1, &main_set, 0, nullptr);
-    p_vkCmdPushConstants(cb, g.layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof p, &p);
+    p_vkCmdPushConstants(cb, g.layout, kPushStages, 0, sizeof p, &p);
     p_vkCmdDraw(cb, 3, 1, 0, 0);
+    if (count > 0 && g.overlay_pipeline) {
+        p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g.overlay_pipeline);
+        p_vkCmdDraw(cb, 6, uint32_t(count), 0, 0);
+    }
     p_vkCmdEndRenderPass(cb);
     return true;
 }

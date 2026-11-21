@@ -23,6 +23,7 @@ namespace {
 
 std::mutex g_gpu_lock;
 std::map<uint64_t, MemoryPool*> g_pools_by_gpu;  // gpu start -> pool
+std::vector<uint64_t> g_flushed_textures;        // guarded by objects_lock(): flushed since last submit
 std::atomic<uint64_t> g_pools_generation{1};     // bumped with every change of the map, under g_gpu_lock
 uint64_t g_gpu_next = 0x100000000ull;  // NVN GPU addresses are 40-bit; keep 0 and low values invalid
 
@@ -196,6 +197,8 @@ void MemoryPoolFlushMappedRange(CPU& c) {
             } else {
                 t->mark_dirty(base - t->offset, end - t->offset);
             }
+            if (!t->image->rendered && g_flushed_textures.size() < 64)
+                g_flushed_textures.push_back(guest);
             film_trace(*t, "flushed", base - t->offset, end - t->offset);
         }
     }
@@ -733,5 +736,12 @@ NX_HLE("nvnTexturePoolGetSize", DescriptorPoolGetSize);
 NX_HLE("nvnDeviceGetTextureHandle", DeviceGetTextureHandle);
 NX_HLE("nvnDeviceGetTexelFetchHandle", DeviceGetTexelFetchHandle);
 NX_HLE("nvnDeviceGetImageHandle", DeviceGetImageHandle);
+
+std::vector<uint64_t> take_flushed_textures() {
+    std::lock_guard lk(objects_lock());
+    std::vector<uint64_t> out;
+    out.swap(g_flushed_textures);
+    return out;
+}
 
 }  // namespace nx::nvn

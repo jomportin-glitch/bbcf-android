@@ -60,6 +60,8 @@ uint32_t g_pass_written = 0;  // targets the open pass's draws wrote: bit c colo
 uint64_t g_pass_ends[8];  // passes ended, by draw_end_rendering reason
 uint64_t g_submit_ns = 0;  // when the submit being replayed started
 VkExtent2D g_pass_extent{};
+VkExtent2D g_pass_area{};
+bool g_pass_area_tight = false;
 
 // What this submit's command buffer already has bound and set. Vulkan keeps the pipeline, vertex and index buffers
 // and dynamic state of a command buffer across its dynamic-rendering passes, and most draws repeated what the draw
@@ -123,7 +125,7 @@ bool depth_only(const Targets& t) {
     return t.depth != 0;
 }
 
-void begin_rendering(VkCommandBuffer cb, const Targets& t) {
+void begin_rendering(VkCommandBuffer cb, const Targets& t, VkExtent2D area_hint = {0, 0}) {
     if (clears_pending_other(t)) clears_flush(cb);  // other targets' clears first, in order
     // An image never written (layout UNDEFINED) has nothing to load: loadOp CLEAR to zero, not a LOAD of whatever
     // the memory held (G3, docs/nvn/DEBUG.md #50); a pending clear still wins (clears_apply). Env: bisecting.
@@ -187,10 +189,22 @@ void begin_rendering(VkCommandBuffer cb, const Targets& t) {
         }
     }
     if (extent.width == UINT32_MAX) extent = {1, 1};
+    // Tighten renderArea on tile GPUs (Adreno TBDR) when the game draws into a sub-region of an oversized target
+    // (e.g. ArcSys handheld mode draws 1280x720 inside 1920x1080 targets). Fresh attachments keep the full extent
+    // once so the unused region is cleanly initialized; later passes load/store only the active tile band (+16px pad
+    // rounded to 32px tile boundaries for bilinear border texels). NX_FULL_RENDER_AREA=1 disables tightening.
+    VkExtent2D area = extent;
+    static const bool full_area = std::getenv("NX_FULL_RENDER_AREA") != nullptr;
+    if (!full_area && !fresh && area_hint.width > 0 && area_hint.height > 0) {
+        uint32_t ax = std::min(extent.width, (area_hint.width + 16u + 31u) & ~31u);
+        uint32_t ay = std::min(extent.height, (area_hint.height + 16u + 31u) & ~31u);
+        if (ax > 0 && ay > 0 && uint64_t(ax) * ay <= uint64_t(extent.width) * extent.height * 3 / 4)
+            area = {ax, ay};
+    }
     VkRenderingAttachmentInfo stencil = depth;  // same view, its own loadOp
     uint32_t cleared = clears_apply(t, colors, depth, stencil);  // pending clears of these targets: loadOp CLEAR
     VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
-    ri.renderArea = {{0, 0}, extent};
+    ri.renderArea = {{0, 0}, area};
     ri.layerCount = 1;
     ri.colorAttachmentCount = t.color_count;
     ri.pColorAttachments = colors;
@@ -201,7 +215,7 @@ void begin_rendering(VkCommandBuffer cb, const Targets& t) {
     g_render_pass = render_pass_objects();
     if (g_render_pass)
         begin_render_pass(cb, t.color_count, formats, colors, dimg ? dimg->format : VK_FORMAT_UNDEFINED, depth, stencil,
-                          extent);
+                          extent, area);
     else
         p_vkCmdBeginRendering(cb, &ri);
     g_rendering = true;
@@ -209,6 +223,8 @@ void begin_rendering(VkCommandBuffer cb, const Targets& t) {
     trace_pass("begin: cleared, fresh", t, cleared, fresh);
     g_pass = t;
     g_pass_extent = extent;
+    g_pass_area = area;
+    g_pass_area_tight = area.width < extent.width || area.height < extent.height;
 }
 
 uint64_t g_dump_draws = 0, g_dump_request = 0;
@@ -437,13 +453,24 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
         GpuImage* wi = t.color_count && t.colors[0] ? image_of(t.colors[0]) : (t.depth ? image_of(t.depth) : nullptr);
         g_uw_wide = wi && wi->uw;
     }
+    VkExtent2D area_hint{0, 0};
+    if (g_state.has_viewport && !g_uw_wide && g_state.viewport[2] > 0 && g_state.viewport[3] > 0) {
+        int64_t x1 = int64_t(g_state.viewport[0]) + g_state.viewport[2];
+        int64_t y1 = int64_t(g_state.viewport[1]) + g_state.viewport[3];
+        if (x1 > 0 && y1 > 0 && x1 <= UINT32_MAX && y1 <= UINT32_MAX)
+            area_hint = {uint32_t(x1), uint32_t(y1)};
+    }
     bool need_break = gathered & kNeedBreak;
     if (gathered & kSampledPending) clears_flush(cb);  // cleared (and stored) before it is sampled
     static const bool bytes = std::getenv("NX_TARGETS_MEMCMP") != nullptr;  // bisecting
     bool targets_changed = !g_rendering || (bytes ? std::memcmp(&g_pass, &tt, sizeof tt) != 0 : !targets_same(g_pass, tt));
-    if (g_rendering && (need_break || targets_changed)) {
+    bool area_overflow = g_rendering && g_pass_area_tight &&
+                         (!g_state.has_viewport || g_uw_wide || area_hint.width == 0 ||
+                          area_hint.width > g_pass_area.width || area_hint.height > g_pass_area.height);
+    if (g_rendering && (need_break || targets_changed || area_overflow)) {
         (targets_changed ? g_stats.breaks_targets : g_stats.breaks_textures)++;
         draw_end_rendering(cb, 1);
+        if (area_overflow) area_hint = {0, 0};
     }
 
     build_sets(cb, *shaders, layout);
@@ -463,7 +490,7 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
                           t.views.level[0], fs ? fs->hash.c_str() : "-");
             gpu_profile_mark(cb, label);
         }
-        begin_rendering(cb, tt);
+        begin_rendering(cb, tt, area_hint);
     }
 
     // Pipeline.
@@ -749,7 +776,7 @@ void draw_end_rendering(VkCommandBuffer cb, int reason) {  // and the pending cl
 }
 bool pass_open() { return g_rendering; }
 bool pass_open_on(const Targets& t) { return g_rendering && targets_same(g_pass, t); }
-VkExtent2D pass_extent() { return g_pass_extent; }
+VkExtent2D pass_extent() { return g_pass_area.width && g_pass_area.height ? g_pass_area : g_pass_extent; }
 void pass_begin(VkCommandBuffer cb, const Targets& t) { begin_rendering(cb, t); }
 // After a clear inside the pass (nvn_clears.cpp). A masked one is a fullscreen draw with its own pipeline, viewport
 // and scissor (nvn_mask_clear.cpp): the next draw sets everything again.

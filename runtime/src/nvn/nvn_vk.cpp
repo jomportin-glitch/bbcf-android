@@ -19,6 +19,7 @@
 #include <tuple>
 #include <vector>
 
+#include "nvn_pipeline.h"
 #include "nvn_vk.h"
 #include "platform.h"
 
@@ -635,6 +636,7 @@ void gpu_submit(const std::vector<std::shared_ptr<CmdList>>& lists, std::shared_
     }
     if (!begin(true)) return;
     draw_begin_submit();
+    preupload_flushed_textures(g_cb);
     gpu_profile_begin(g_cb);
     zero_draws_begin_submit(g_cb);
     occlusion_begin_submit(g_cb);

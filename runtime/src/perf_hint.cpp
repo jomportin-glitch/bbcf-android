@@ -11,8 +11,10 @@
 #include <fcntl.h>
 #include <sys/ioctl.h>
 #include <sys/syscall.h>
+#include <sys/system_properties.h>
 
 #include <cerrno>
+#include <cstring>
 #include <unistd.h>
 
 #include <algorithm>
@@ -73,7 +75,18 @@ bool g_dirty = false;
 // off with NX_GPU_TURBO=1, back on (the driver's normal clock control) otherwise.
 void gpu_turbo() {
     const char* e = std::getenv("NX_GPU_TURBO");
-    const bool turbo = e && e[0] == '1';
+    const bool force = e && std::strcmp(e, "force") == 0;
+    bool turbo = force || (e && e[0] == '1');
+    if (turbo && !force) {
+        // On Snapdragon 680/685/662/460 (bengal/khaje, Adreno 610), turning KGSL PWRCTRL off disables DCVS while the
+        // GPU is at its idle clock and locks it ~2.8x slower. Keep normal power control unless NX_GPU_TURBO=force.
+        char platform[PROP_VALUE_MAX] = {};
+        __system_property_get("ro.board.platform", platform);
+        if (std::strcmp(platform, "bengal") == 0 || std::strcmp(platform, "khaje") == 0) {
+            log("gpu turbo: skipped on %s (KGSL PWRCTRL off locks Adreno 610 low; keeping normal)", platform);
+            turbo = false;
+        }
+    }
     struct Property {
         unsigned int type;
         void* value;
