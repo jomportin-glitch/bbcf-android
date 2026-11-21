@@ -48,6 +48,7 @@
 #include "kernel.h"
 #include "platform.h"
 #include "platform_android.h"
+#include "touch_layout.h"
 #if NX_NCE
 #include "nce/nce.h"
 #endif
@@ -651,11 +652,37 @@ void hide_system_bars(JNIEnv* env, jobject activity) {
     if (env->ExceptionCheck()) env->ExceptionClear();
 }
 
-int on_ui_request(int fd, int, void*) {
-    char buf[16];
-    while (read(fd, buf, sizeof buf) > 0) {
+void open_menu_on_ui(JNIEnv* env, jobject activity) {
+    if (!env || !activity) return;
+    jclass act = env->GetObjectClass(activity);
+    if (!act || env->ExceptionCheck()) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        return;
     }
-    if (g_activity) hide_system_bars(g_activity->env, g_activity->clazz);
+    jmethodID m = env->GetMethodID(act, "openMenuFromNative", "()V");
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        return;
+    }
+    if (m) env->CallVoidMethod(activity, m);
+    if (env->ExceptionCheck()) env->ExceptionClear();
+}
+
+int on_ui_request(int fd, int, void*) {
+    char buf[32];
+    bool want_immersive = false;
+    bool want_menu = false;
+    ssize_t n;
+    while ((n = read(fd, buf, sizeof buf)) > 0) {
+        for (ssize_t i = 0; i < n; i++) {
+            if (buf[i] == 1) want_immersive = true;
+            else if (buf[i] == 2) want_menu = true;
+        }
+    }
+    if (g_activity) {
+        if (want_immersive) hide_system_bars(g_activity->env, g_activity->clazz);
+        if (want_menu) open_menu_on_ui(g_activity->env, g_activity->clazz);
+    }
     return 1;
 }
 
@@ -664,11 +691,87 @@ void request_immersive() {
     if (g_ui_pipe[1] >= 0) (void)write(g_ui_pipe[1], &c, 1);
 }
 
+void reload_config_from_disk(bool reset_speed) {
+    if (nx::plat::g_root.empty()) return;
+    for (const char* k : {"NX_STRETCH", "NX_SHOW_FPS", "NX_FRAMESKIP", "NX_GAMEPAD_LAYOUT", "NX_GAMEPAD_BINDS",
+                          "NX_TOUCH_SHOW", "NX_TOUCH_HIDE", "NX_TOUCH_SIZE", "NX_TOUCH_OPACITY",
+                          "NX_TOUCH_MIRROR", "NX_TOUCH_LAYOUT", "NX_TOUCH_MACROS", "NX_TOUCH_LABELS",
+                          "NX_TOUCH_STICK_MODE", "NX_TOUCH_STICK_DPAD", "NX_TOUCH_DIAG",
+                          "NX_SLOWMO_MODE", "NX_SLOWMO_SPEED", "NX_FRAME_CTRL", "NX_FRAME_STEP", "NX_REWIND_BUFFER"})
+        unsetenv(k);
+    std::ifstream f(nx::plat::g_root + "/config.txt");
+    std::string line;
+    while (std::getline(f, line)) {
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+        auto eq = line.find('=');
+        if (line.rfind("NX_", 0) == 0 && eq != std::string::npos) {
+            const std::string key = line.substr(0, eq);
+            const std::string value = line.substr(eq + 1);
+            const bool refresh = key == "NX_STRETCH" || key == "NX_SHOW_FPS" || key == "NX_FRAMESKIP" ||
+                                 key == "NX_GAMEPAD_LAYOUT" || key == "NX_GAMEPAD_BINDS" ||
+                                 key == "NX_FRAME_CTRL" || key == "NX_FRAME_STEP" || key == "NX_REWIND_BUFFER" ||
+                                 key.rfind("NX_TOUCH_", 0) == 0 || key.rfind("NX_SLOWMO_", 0) == 0;
+            setenv(key.c_str(), value.c_str(), refresh ? 1 : 0);
+        }
+    }
+    nx::plat::touch_reload(reset_speed);
+}
+
 }  // namespace
+
+namespace nx::plat {
+void notify_open_menu() {
+    char c = 2;
+    if (g_ui_pipe[1] >= 0) (void)write(g_ui_pipe[1], &c, 1);
+}
+}  // namespace nx::plat
 
 // Frames presented so far, for the launcher's FPS counter (GameActivity.nativeFrames, in the game's own process).
 extern "C" JNIEXPORT jlong JNICALL Java_io_github_belmantegu_wonderrecomp_GameActivity_nativeFrames(JNIEnv*, jclass) {
     return jlong(nx::g_frame.load());
+}
+
+// BBTAG in-game menu, live settings/controls reload, slow-motion, and frame-step/rewind JNI bridge.
+extern "C" JNIEXPORT void JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeReloadConfig(JNIEnv*, jclass) {
+    reload_config_from_disk(false);
+    nx::plat::clear_touch_state();
+}
+extern "C" JNIEXPORT void JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeSetMenuPaused(JNIEnv*, jclass, jboolean paused) {
+    if (paused) nx::plat::clear_touch_state();
+    nx::plat::set_menu_paused(paused != JNI_FALSE);
+}
+extern "C" JNIEXPORT void JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeSetOverlaySuppressed(JNIEnv*, jclass, jboolean suppressed) {
+    nx::plat::set_touch_overlay_suppressed(suppressed != JNI_FALSE);
+}
+extern "C" JNIEXPORT void JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeSetUserFramePaused(JNIEnv*, jclass, jboolean paused) {
+    nx::plat::set_user_frame_paused(paused != JNI_FALSE);
+}
+extern "C" JNIEXPORT jboolean JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeIsUserFramePaused(JNIEnv*, jclass) {
+    return nx::plat::user_frame_paused() ? JNI_TRUE : JNI_FALSE;
+}
+extern "C" JNIEXPORT void JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeFrameStep(JNIEnv*, jclass) {
+    nx::plat::request_frame_step();
+}
+extern "C" JNIEXPORT void JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeFrameRewind(JNIEnv*, jclass) {
+    nx::plat::request_frame_rewind();
+}
+extern "C" JNIEXPORT jint JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeGetRewindOffset(JNIEnv*, jclass) {
+    return jint(nx::plat::frame_rewind_offset());
+}
+extern "C" JNIEXPORT jint JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeGetHistoryCount(JNIEnv*, jclass) {
+    return jint(nx::plat::frame_history_count());
+}
+extern "C" JNIEXPORT jint JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeGetSpeedPct(JNIEnv*, jclass) {
+    return jint(nx::plat::game_speed_pct());
+}
+extern "C" JNIEXPORT void JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeSetSpeedPct(JNIEnv*, jclass, jint pct) {
+    nx::plat::set_game_speed_pct(int(pct));
+}
+extern "C" JNIEXPORT jlong JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeGetFrameNumber(JNIEnv*, jclass) {
+    return jlong(nx::g_frame.load(std::memory_order_relaxed));
+}
+extern "C" JNIEXPORT void JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeLeaveGame(JNIEnv*, jclass) {
+    nx::plat::leave_game();
 }
 
 extern "C" JNIEXPORT void ANativeActivity_onCreate(ANativeActivity* activity, void* saved, size_t size) {
@@ -755,19 +858,7 @@ extern "C" void android_main(android_app* app) {
     // config.txt's NX_* lines become environment variables (the NVN layer reads its switches with getenv), without
     // overriding a variable already set. Android defaults: handheld (720p, the lighter GPU load).
     {
-        unsetenv("NX_STRETCH");
-        std::ifstream f(g_root + "/config.txt");
-        std::string line;
-        while (std::getline(f, line)) {
-            while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
-            auto eq = line.find('=');
-            if (line.rfind("NX_", 0) == 0 && eq != std::string::npos) {
-                const std::string key = line.substr(0, eq);
-                const std::string value = line.substr(eq + 1);
-                // Launcher and NativeActivity share a process: update stretch even if a previous launch set it to "1".
-                setenv(key.c_str(), value.c_str(), key == "NX_STRETCH" ? 1 : 0);
-            }
-        }
+        reload_config_from_disk(true);
         // NX_HANDHELD=0 in config.txt (the launcher's TV mode): docked, 1080p. svc_am.cpp tests only whether the variable
         // exists, so "0" must remove it.
         if (const char* h = getenv("NX_HANDHELD"); h && h[0] == '0')

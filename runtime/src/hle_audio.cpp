@@ -18,6 +18,7 @@
 #include "diagnostics.h"
 #include "kernel.h"
 #include "platform.h"
+#include "touch_layout.h"
 
 namespace nx {
 
@@ -648,9 +649,18 @@ void audio_render_thread(CPU& c) {
     log("audio: render thread running");
     uint64_t next = plat::monotonic_ns();
     for (;;) {
-        next += 5'000'000;
-        int64_t wait = int64_t(next - plat::monotonic_ns());
-        if (wait > 0) plat::sleep_ns(wait);
+        if (plat::frame_paused()) {
+            if (plat::consume_audio_render_step() == 0) {
+                plat::sleep_ns(6'000'000);
+                next = plat::monotonic_ns();
+                continue;
+            }
+            next = plat::monotonic_ns();
+        } else {
+            next += 5'000'000;
+            int64_t wait = int64_t(next - plat::monotonic_ns());
+            if (wait > 0) plat::sleep_ns(wait);
+        }
         std::vector<uint64_t> list;
         {
             std::lock_guard lk(g_renderers_lock);

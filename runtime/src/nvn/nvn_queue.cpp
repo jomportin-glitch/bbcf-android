@@ -28,6 +28,10 @@
 #include "nvn.h"
 #include "nvn_ultrawide.h"
 #include "platform.h"
+#include "touch_layout.h"
+#if NX_NCE
+#include "nce/nce.h"
+#endif
 
 namespace nx {
 extern std::atomic<uint64_t> g_movie_gots;      // hle_movie.cpp
@@ -35,6 +39,7 @@ extern std::atomic<int64_t> g_movie_last_pts;
 void svc_profile_mark(int role);
 void svc_profile_report(uint64_t frames, int role);
 uint64_t display_period_ns();
+uint64_t effective_display_period_ns();
 extern std::atomic<uint64_t> g_tick_calls, g_yield_calls, g_sleep_calls;
 }
 namespace nx::nvn {
@@ -103,6 +108,10 @@ void av_sync(uint64_t now) {
     static uint64_t last = 0, n = 0;
     static double period = 33.3;
     static uint32_t applied = 0;
+    if (plat::game_speed_pct() < 100 || plat::frame_paused()) {
+        last = now;
+        return;
+    }
     if (last && now - last < 500'000'000ull) period += (double(now - last) / 1e6 - period) * 0.05;
     last = now;
     if (++n % 15) return;
@@ -256,13 +265,7 @@ std::atomic<bool> g_skip_next{false};     // the frame being recorded now: its p
 std::atomic<bool> g_replay_skips{false};  // the replay running now belongs to such a frame
 uint64_t g_frames_skipped = 0;
 
-int frameskip_mode() {
-    static const int mode = [] {
-        const char* e = std::getenv("NX_FRAMESKIP");
-        return e ? std::atoi(e) : 0;
-    }();
-    return mode;
-}
+int frameskip_mode() { return plat::frameskip_live_mode(); }
 
 void QueueSubmitCommands(CPU& c) {  // (NVNqueue*, int count, const NVNcommandHandle*)
     plat::perf_hint_thread();  // this thread replays: part of every frame (perf_hint.cpp)
@@ -613,19 +616,39 @@ void WindowSetPresentInterval(CPU& c) {
 // it the game runs as fast as it can once it is faster than 60 fps. A late frame is not snapped to the next vsync
 // (an 18 ms frame stays 18 ms, not 33). NX_NO_FRAME_LIMIT=1: unpaced.
 // Returns how late this present came against the schedule (0: on time, after any sleep).
-uint64_t pace_present(int interval) {
+uint64_t pace_present(int interval, bool reset_timer = false) {
     static const bool off = std::getenv("NX_NO_FRAME_LIMIT") != nullptr;
+    static uint64_t prev = 0;
     static uint64_t next = 0;
+    if (reset_timer) {
+        prev = 0;
+        next = 0;
+    }
     if (off || interval <= 0) return 0;
     uint64_t now = plat::monotonic_ns();
-    const uint64_t late = next && now > next ? now - next : 0;
-    if (next > now) plat::sleep_ns(next - now), now = plat::monotonic_ns();
+    const uint64_t late = (plat::game_speed_pct() < 100 || reset_timer) ? 0 : (next && now > next ? now - next : 0);
+    uint64_t gen = plat::game_speed_gen();
+    if (next > now && !plat::frame_paused()) {
+        for (;;) {
+            if (plat::frame_paused()) break;
+            now = plat::monotonic_ns();
+            if (plat::game_speed_gen() != gen) {
+                gen = plat::game_speed_gen();
+                uint64_t new_period = uint64_t(interval) * effective_display_period_ns();
+                next = prev ? prev + new_period : now;
+            }
+            if (now >= next) break;
+            plat::sleep_ns(int64_t(std::min<uint64_t>(next - now, 8'000'000ull)));
+        }
+        now = plat::monotonic_ns();
+    }
     static uint64_t presents = 0, at2 = 0;  // how often the game asks for 30 fps (interval 2), per 600 presents
     at2 += interval >= 2;
     if (++presents % 600 == 0)
         log("nvn: %llu of the last 600 presents at interval >= 2", (unsigned long long)at2), at2 = 0, log_wait_sites();
-    uint64_t period = uint64_t(interval) * display_period_ns();
-    next = (next > now ? next : now) + period;
+    uint64_t period = uint64_t(interval) * effective_display_period_ns();
+    prev = (next > now ? next : now);
+    next = prev + period;
     return late;
 }
 
@@ -648,27 +671,63 @@ void QueuePresentTexture(CPU& c) {
         static int next_slot = 0;
         const bool skipped = g_skip_next.load(std::memory_order_relaxed);
         worker_wait(queued[next_slot]);
+        uint64_t last_texture = 0;
+        std::array<int32_t, 4> last_crop{0, 0, 0, 0};
         if (!w->textures.empty()) {
             size_t idx = size_t(c.x[2]) < w->textures.size() ? size_t(c.x[2]) : (size_t(c.x[2]) % w->textures.size());
-            uint64_t texture = w->textures[idx];
-            std::array<int32_t, 4> crop{w->crop[0], w->crop[1], w->crop[2], w->crop[3]};
+            last_texture = w->textures[idx];
+            last_crop = {w->crop[0], w->crop[1], w->crop[2], w->crop[3]};
             if (skipped)
                 g_frames_skipped++;
             else
-                queued[next_slot] = worker_run([texture, crop] { gpu_present(texture, crop.data()); });
+                queued[next_slot] = worker_run([last_texture, last_crop] { gpu_present(last_texture, last_crop.data(), false); });
             next_slot ^= 1;
         } else {
             static int no_tex_log = 0;
             if (no_tex_log++ < 5) log("nvn: QueuePresentTexture: window %llx has 0 textures!", (unsigned long long)c.x[1]);
         }
-        const uint64_t late = pace_present(w->interval);
+        bool was_paused = false;
+        if (plat::frame_paused()) {
+            was_paused = true;
+            if (plat::consume_frame_step() > 0) {
+                // Multi-frame step batch in progress (e.g. +4 or +23): run frames smoothly until batch completes.
+#if NX_NCE
+                nce::sync_tick_offset();
+#endif
+            } else {
+                // Ensure the just-submitted present finishes before we enter the pause redraw loop.
+                worker_wait(queued[next_slot ^ 1]);
+                // Redraw once immediately so paused badges show right away.
+                if (last_texture) {
+                    plat::consume_paused_redraw();
+                    worker_wait(worker_run([last_texture, last_crop] { gpu_present(last_texture, last_crop.data(), true); }));
+                }
+                while (plat::frame_paused()) {
+#if NX_NCE
+                    nce::sync_tick_offset();
+#endif
+                    if (plat::poll_frame_hold_resume(plat::monotonic_ns())) break;
+                    if (plat::consume_frame_step() > 0) break;
+                    if (plat::consume_paused_redraw() && last_texture) {
+                        worker_wait(worker_run([last_texture, last_crop] { gpu_present(last_texture, last_crop.data(), true); }));
+                    }
+                    plat::sleep_ns(8'000'000);
+                }
+#if NX_NCE
+                nce::sync_tick_offset();
+#endif
+            }
+        }
+        const uint64_t late = pace_present(w->interval, was_paused);
         const int mode = frameskip_mode();
         static const uint64_t skip_threshold = []() -> uint64_t {
             const char* e = std::getenv("NX_FRAMESKIP_THRESHOLD_MS");
             if (e && std::atoi(e) > 0) return uint64_t(std::atoi(e)) * 1000000ull;
             return display_period_ns() / 3;  // ~5.5 ms late (frame period > 22.2 ms, < 45 fps)
         }();
-        g_skip_next = mode == 2 ? !skipped : mode == 1 && !skipped && late > skip_threshold;
+        g_skip_next = (plat::game_speed_pct() < 100 || was_paused || plat::frame_paused())
+                          ? false
+                          : (mode == 2 ? !skipped : mode == 1 && !skipped && late > skip_threshold);
     }
     work_from = plat::monotonic_ns();
     uint64_t n = ++g_presents;

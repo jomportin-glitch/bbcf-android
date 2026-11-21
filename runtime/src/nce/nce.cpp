@@ -15,6 +15,7 @@
 
 #include "netplay/determinism.h"
 #include "platform.h"
+#include "touch_layout.h"
 
 #if !defined(__aarch64__)
 #error "NX_NCE runs the game's AArch64 code natively: AArch64 hosts only"
@@ -487,7 +488,9 @@ HleFn g_hooks[kMaxHooks];
 std::atomic<uint32_t> g_hook_count{0};
 
 // The counter: guest ticks = (CNTVCT * mul) >> 32, minus an offset that lines them up with plat::monotonic_ns().
+// g_tick_off_live adds accumulated frame-pause ticks so inline CNTPCT_EL0 reads never jump across a pause.
 uint64_t g_tick_mul = uint64_t(1) << 32, g_tick_off = 0;
+alignas(8) uint64_t g_tick_off_live = 0;
 
 uint64_t cntvct() {
     uint64_t v;
@@ -544,10 +547,11 @@ uint64_t counter_stub(Region& r, uint32_t n, uint64_t site) {
     r.emit(0x9BC07C00u | b << 16 | a << 5 | a);  // umulh xA, xA, xB
     r.emit(0x93C08000u | n << 16 | a << 5 | n);  // extr xN, xA, xN, #32
     const uint64_t ldr_sub = r.emit(0);
+    r.emit(0xF9400000u | b << 5 | b);            // ldr xB, [xB]
     r.emit(0xCB000000u | b << 16 | n << 5 | n);  // sub xN, xN, xB
     r.emit(0xA8C103E0u | b << 10 | a);           // ldp xA, xB, [sp], #16
     r.emit(b_to(r.cur, site + 4));
-    const uint64_t mul = r.emit64(g_tick_mul), off = r.emit64(g_tick_off);
+    const uint64_t mul = r.emit64(g_tick_mul), off = r.emit64(reinterpret_cast<uint64_t>(&g_tick_off_live));
     st<uint32_t>(ldr_mul, ldr_literal(ldr_mul, mul, b));
     st<uint32_t>(ldr_sub, ldr_literal(ldr_sub, off, b));
     return start;
@@ -561,6 +565,7 @@ void init() {
     if (!freq) freq = 19200000;
     g_tick_mul = uint64_t(((unsigned __int128)19200000 << 32) / freq);
     g_tick_off = scaled(cntvct()) - plat::monotonic_ns() * 192 / 10000;
+    __atomic_store_n(&g_tick_off_live, g_tick_off, __ATOMIC_RELEASE);
     g_counter_svc = det::requested();
 
     // The thunks: kThunkBase + 16 * i runs HLE function i; the common code right after them.
@@ -763,7 +768,15 @@ uint64_t hook(uint64_t addr, HleFn fn) {
     return original;
 }
 
-uint64_t tick() { return scaled(cntvct()) - g_tick_off; }
+uint64_t tick() {
+    uint64_t raw = scaled(cntvct()) - g_tick_off;
+    int64_t eff_pause = 0;
+    uint64_t adj = plat::adjust_guest_ticks(raw, &eff_pause);
+    __atomic_store_n(&g_tick_off_live, uint64_t(int64_t(g_tick_off) + eff_pause), __ATOMIC_RELEASE);
+    return adj;
+}
+
+void sync_tick_offset() { (void)tick(); }
 
 bool guest_fault_context(void* ucontext, CPU& c, uint64_t& pc) {
     const auto* uc = static_cast<const ucontext_t*>(ucontext);

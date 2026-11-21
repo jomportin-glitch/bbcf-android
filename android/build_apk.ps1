@@ -114,9 +114,10 @@ if (Test-Path $java) {
     $sources = @((Get-ChildItem $java -Recurse -Filter *.java).FullName)
     & "$jdk\bin\javac.exe" -encoding UTF-8 -source 1.8 -target 1.8 -Xlint:-options -bootclasspath $jar -d "$out\classes" @sources
     if ($LASTEXITCODE) { throw "javac failed" }
-    $classes = @((Get-ChildItem "$out\classes" -Recurse -Filter *.class).FullName)
+    & "$jdk\bin\jar.exe" cf "$out\classes.jar" -C "$out\classes" .
+    if ($LASTEXITCODE) { throw "jar failed" }
     $env:JAVA_HOME = $jdk
-    & "$bt\d8.bat" --release --min-api 29 --lib $jar --output "$out\dex" @classes
+    & "$bt\d8.bat" --release --min-api 29 --lib $jar --output "$out\dex" "$out\classes.jar"
     if ($LASTEXITCODE) { throw "d8 failed" }
     [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($apk, "$out\dex\classes.dex", "classes.dex", "Optimal") | Out-Null
 }

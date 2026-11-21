@@ -22,6 +22,7 @@
 #include "nvn_pipeline.h"
 #include "nvn_vk.h"
 #include "platform.h"
+#include "touch_layout.h"
 
 #include <nx/game.h>
 
@@ -706,7 +707,7 @@ void present_headless(uint64_t texture) {
     debug_dump_textures(presents);
 }
 
-void gpu_present(uint64_t texture, const int32_t* crop) {
+void gpu_present(uint64_t texture, const int32_t* crop, bool is_paused_redraw) {
     plat::perf_hint_thread();  // the thread that presents takes part in the frame (perf_hint.cpp)
     std::lock_guard lk(g_gpu);
     PresentTimer timer;
@@ -733,6 +734,15 @@ void gpu_present(uint64_t texture, const int32_t* crop) {
         if (sc_log++ < 5) log("gpu_present: make_swapchain failed!");
         return;
     }
+    const int want_hist = plat::rewind_buffer_frames();
+    const int cur_hist = present_history_capacity();
+    if (want_hist != cur_hist) {
+        if (cur_hist > 0) {
+            if (async_gpu()) frame_wait_all();
+            p_vkDeviceWaitIdle(g_device);
+        }
+        present_history_sync(want_hist);
+    }
     uint32_t index = 0;
     VkSemaphore acquired = async_gpu() ? frame_acquire_semaphore() : g_acquired;
     VkResult r = p_vkAcquireNextImageKHR(g_device, g_swapchain, UINT64_MAX, acquired, VK_NULL_HANDLE, &index);
@@ -752,31 +762,47 @@ void gpu_present(uint64_t texture, const int32_t* crop) {
             VkImageSubresourceRange rr{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
             p_vkCmdClearColorImage(g_cb, src->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &v, 1, &rr);
         }
+        if (!is_paused_redraw && want_hist > 0) {
+            present_history_capture(g_cb, *src, crop);
+        }
     }
-    bool drawn = src && present_pass_record(g_cb, *src, crop, index);  // nvn_present.cpp: leaves dst PRESENT_SRC
-    if (src && !drawn) transition(g_cb, *src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    GpuImage* show = src;
+    const int32_t* show_crop = crop;
+    if (is_paused_redraw) {
+        int off = plat::frame_rewind_offset();
+        if (off > 0) {
+            if (GpuImage* h = present_history_image(off)) {
+                show = h;
+                show_crop = nullptr;
+            }
+        }
+    }
+    bool drawn = show && present_pass_record(g_cb, *show, show_crop, index, is_paused_redraw);  // nvn_present.cpp: leaves dst PRESENT_SRC
+    if (show && !drawn) transition(g_cb, *show, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     if (!drawn) transition(g_cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-    if (src && !drawn) {
+    if (show && !drawn) {
         VkImageBlit blit{};
         blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        blit.srcOffsets[1] = {int32_t(src->width), int32_t(src->height), 1};
-        if (crop && crop[2] > 0 && crop[3] > 0 && crop[0] + crop[2] <= int32_t(src->width) &&
-            crop[1] + crop[3] <= int32_t(src->height))  // nvnWindowSetCrop
-            blit.srcOffsets[0] = {crop[0], crop[1], 0}, blit.srcOffsets[1] = {crop[0] + crop[2], crop[1] + crop[3], 1};
+        blit.srcOffsets[1] = {int32_t(show->width), int32_t(show->height), 1};
+        if (show_crop && show_crop[2] > 0 && show_crop[3] > 0 && show_crop[0] + show_crop[2] <= int32_t(show->width) &&
+            show_crop[1] + show_crop[3] <= int32_t(show->height))  // nvnWindowSetCrop
+            blit.srcOffsets[0] = {show_crop[0], show_crop[1], 0}, blit.srcOffsets[1] = {show_crop[0] + show_crop[2], show_crop[1] + show_crop[3], 1};
         if (origin_lower_left()) std::swap(blit.srcOffsets[0].y, blit.srcOffsets[1].y);  // bottom row first
         blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         blit.dstOffsets[1] = {int32_t(g_sc_extent.width), int32_t(g_sc_extent.height), 1};
-        p_vkCmdBlitImage(g_cb, src->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst.image,
+        p_vkCmdBlitImage(g_cb, show->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst.image,
                          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
     }
     if (!drawn) transition(g_cb, dst, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
     static uint64_t presents = 0;
-    presents++;
-    if (presents % (presents < 300 ? 60 : 300) == 0) draw_log_stats();
-    if (presents % 60 == 0) log_timing(60), gpu_profile_log(60);
-    if (presents % 300 == 0) zero_draws_log();
-    frame_sig_flush(presents);
-    const bool due = frame_dump_due(presents);
+    if (!is_paused_redraw) {
+        presents++;
+        if (presents % (presents < 300 ? 60 : 300) == 0) draw_log_stats();
+        if (presents % 60 == 0) log_timing(60), gpu_profile_log(60);
+        if (presents % 300 == 0) zero_draws_log();
+        frame_sig_flush(presents);
+    }
+    const bool due = !is_paused_redraw && frame_dump_due(presents);
     bool dump = src && due;
     if (dump) transition(g_cb, *src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);  // the present pass left it sampled
     dump = dump && frame_dump_record(g_cb, *src);

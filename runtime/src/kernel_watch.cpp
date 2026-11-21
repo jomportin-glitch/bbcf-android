@@ -14,6 +14,7 @@
 
 #include "kernel_state.h"
 #include "platform.h"
+#include "touch_layout.h"
 
 namespace nx {
 
@@ -112,7 +113,7 @@ static void watchdog(void*) {
             log("profile: %s", ok ? "written to profile.txt" : "not available on this platform");
         }
         uint64_t f = g_frame, now = plat::monotonic_ns();
-        if (f != last || plat::window_minimized()) {
+        if (f != last || plat::window_minimized() || plat::frame_paused()) {
             last = f;
             since = now;
             reported = false;
@@ -166,6 +167,12 @@ static void stall_sampler(void*) {
         plat::sleep_ns(5'000'000);
         uint64_t f = g_frame, now = plat::monotonic_ns();
         if (dump_at && now >= dump_at) dump_threads(), dump_at = 0;
+        if (plat::game_speed_pct() < 100 || plat::frame_paused()) {
+            hits.clear();
+            last_frame = f;
+            since = now;
+            continue;
+        }
         if (f != last_frame || plat::window_minimized()) {
             uint64_t ms = (now - since) / 1'000'000;
             if (last_frame && ms > 100 && !hits.empty()) {

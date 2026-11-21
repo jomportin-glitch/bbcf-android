@@ -22,6 +22,7 @@
 #include "nce/nce.h"
 #endif
 #include "platform.h"
+#include "touch_layout.h"
 
 namespace nx {
 
@@ -85,7 +86,7 @@ CPU* current_cpu_or_null() { return t_self ? &t_self->ctx : nullptr; }
 // Native execution: the counter the game's own mrs CNTPCT_EL0 reads (nce.cpp), lined up with monotonic_ns at boot.
 uint64_t system_tick() { return det::system_tick(nce::tick()); }
 #else
-uint64_t system_tick() { return det::system_tick(plat::monotonic_ns() * 192 / 10000); }  // 19.2 MHz
+uint64_t system_tick() { return det::system_tick(plat::adjust_guest_ticks(plat::monotonic_ns() * 192 / 10000)); }  // 19.2 MHz
 #endif
 
 // The spin throttles below (a 0.5 ms nap for threads spinning on the tick or on yields) were made for Hades on phones.
