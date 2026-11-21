@@ -3,6 +3,7 @@ package io.github.bbtagrecomp;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Context;
+import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.ShortcutInfo;
@@ -37,6 +38,8 @@ import java.io.FileWriter;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -45,11 +48,22 @@ import java.util.Map;
 /**
  * The home screen in front of the game (a NativeActivity, libbbtag.so): checks for the player's data in Internal
  * storage/BlazBlue Cross Tag Battle, shows options, allows on-device shader compilation directly from the NSP/XCI
- * (zero PC required), and writes config.txt.
+ * (plus optional Update and DLC NSPs, zero PC required), and writes config.txt.
  */
 public class Launcher extends Activity {
     static final String DATA = "BlazBlue Cross Tag Battle";
-    static final int PICK_GAME = 1, PICK_KEYS = 2, PREPARE = 3, PICK_DRIVER = 4, PICK_ICON = 5;
+    static final int PICK_GAME = 1, PICK_KEYS = 2, PREPARE = 3, PICK_DRIVER = 4, PICK_ICON = 5,
+            PICK_UPDATE = 6, PICK_DLC = 7;
+    static final long MAX_COPY_DLC_BYTES = 64L * 1024L * 1024L;
+
+    static final class SafDlc {
+        final String uri, name, tids;
+        SafDlc(String uri, String name, String tids) {
+            this.uri = uri;
+            this.name = name;
+            this.tids = tids;
+        }
+    }
 
     static final class Option {
         final String key, es, en;
@@ -75,6 +89,7 @@ public class Launcher extends Activity {
     final List<Option> options = new ArrayList<>();
     final Map<String, String> config = new LinkedHashMap<>();
     TextView status;
+    TextView updateLabel, dlcLabel;
     Button play;
 
     String t(String spanish, String english) { return es ? spanish : english; }
@@ -97,24 +112,96 @@ public class Launcher extends Activity {
     SharedPreferences prefs() { return getSharedPreferences("game", MODE_PRIVATE); }
     String gameUri() { return prefs().getString("uri", null); }
     String gameName() { return prefs().getString("name", ""); }
+    String baseTid() { return prefs().getString("base_tid", ""); }
+    String updateUri() { return prefs().getString("update_uri", null); }
+    String updateName() { return prefs().getString("update_name", ""); }
+    String updateTid() { return prefs().getString("update_tid", ""); }
 
     static File keysFile(Context c, String name) { return new File(new File(c.getFilesDir(), "keys"), name); }
     boolean hasKeys() { return keysFile(this, "prod.keys").length() > 0; }
 
-    boolean gameReadable() {
-        if (gameUri() == null) return false;
-        try (ParcelFileDescriptor f = getContentResolver().openFileDescriptor(Uri.parse(gameUri()), "r")) {
+    File internalDlcDir() {
+        File d = new File(getFilesDir(), "dlc");
+        if (!d.exists()) d.mkdirs();
+        return d;
+    }
+
+    File externalDlcDir() { return new File(dataDir(), "dlc"); }
+
+    static boolean isContainerName(String name) {
+        if (name == null) return false;
+        String l = name.toLowerCase(Locale.ROOT);
+        return l.endsWith(".nsp") || l.endsWith(".xci");
+    }
+
+    static List<File> listDirDlcs(File dir) {
+        List<File> out = new ArrayList<>();
+        if (dir == null || !dir.isDirectory()) return out;
+        File[] files = dir.listFiles();
+        if (files == null) return out;
+        Arrays.sort(files, new Comparator<File>() {
+            @Override
+            public int compare(File a, File b) {
+                return a.getName().compareToIgnoreCase(b.getName());
+            }
+        });
+        for (File f : files) {
+            if (f.isFile() && isContainerName(f.getName())) out.add(f);
+        }
+        return out;
+    }
+
+    List<SafDlc> loadSafDlcs() {
+        List<SafDlc> out = new ArrayList<>();
+        String raw = prefs().getString("dlc_saf_entries", "");
+        if (raw == null || raw.isEmpty()) return out;
+        for (String line : raw.split("\n")) {
+            if (line.isEmpty()) continue;
+            String[] p = line.split("\t", -1);
+            if (p.length >= 2 && !p[0].isEmpty()) {
+                out.add(new SafDlc(p[0], p[1], p.length >= 3 ? p[2] : ""));
+            }
+        }
+        return out;
+    }
+
+    void saveSafDlcs(List<SafDlc> list) {
+        StringBuilder sb = new StringBuilder();
+        for (SafDlc d : list) {
+            sb.append(d.uri).append('\t').append(d.name.replace('\t', ' ').replace('\n', ' '))
+                    .append('\t').append(d.tids.replace('\t', ' ').replace('\n', ' ')).append('\n');
+        }
+        prefs().edit().putString("dlc_saf_entries", sb.toString()).apply();
+    }
+
+    int totalDlcCount() {
+        int n = listDirDlcs(internalDlcDir()).size() + loadSafDlcs().size();
+        if (hasAccess()) n += listDirDlcs(externalDlcDir()).size();
+        return n;
+    }
+
+    boolean uriReadable(String uriStr) {
+        if (uriStr == null || uriStr.isEmpty()) return false;
+        try (ParcelFileDescriptor f = getContentResolver().openFileDescriptor(Uri.parse(uriStr), "r")) {
             return f != null;
         } catch (Exception e) {
             return false;
         }
     }
 
+    boolean gameReadable() { return uriReadable(gameUri()); }
+
+    String expectedImportKey() {
+        String base = gameName();
+        String upd = updateName();
+        return (updateUri() != null && !upd.isEmpty()) ? (base + " + " + upd) : base;
+    }
+
     boolean prepared() {
         File note = new File(dataDir(), "spirv/import.txt");
         if (!note.canRead()) return false;
         try (BufferedReader r = new BufferedReader(new FileReader(note))) {
-            return gameName().equals(r.readLine());
+            return expectedImportKey().equals(r.readLine());
         } catch (Exception e) {
             return false;
         }
@@ -140,11 +227,53 @@ public class Launcher extends Activity {
         Intent i = new Intent(this, ImportActivity.class);
         i.putExtra(ImportActivity.EXTRA_URI, gameUri());
         i.putExtra(ImportActivity.EXTRA_NAME, gameName());
+        if (updateUri() != null) {
+            i.putExtra(ImportActivity.EXTRA_UPDATE_URI, updateUri());
+            i.putExtra(ImportActivity.EXTRA_UPDATE_NAME, updateName());
+        }
+        List<SafDlc> saf = loadSafDlcs();
+        if (!saf.isEmpty()) {
+            ArrayList<String> uris = new ArrayList<>();
+            ArrayList<String> names = new ArrayList<>();
+            for (SafDlc d : saf) {
+                uris.add(d.uri);
+                names.add(d.name);
+            }
+            i.putStringArrayListExtra(ImportActivity.EXTRA_DLC_URIS, uris);
+            i.putStringArrayListExtra(ImportActivity.EXTRA_DLC_NAMES, names);
+        }
+        i.putExtra(ImportActivity.EXTRA_DLC_DIRS, new String[] {
+                internalDlcDir().getPath(), externalDlcDir().getPath()
+        });
+        i.putExtra(ImportActivity.EXTRA_IMPORT_KEY, expectedImportKey());
         startActivityForResult(i, PREPARE);
+    }
+
+    static void unsetEnvQuiet(String key) {
+        try {
+            Os.unsetenv(key);
+        } catch (Exception ignored) {
+        }
     }
 
     boolean openGameForRuntime() {
         try {
+            unsetEnvQuiet("NX_UPDATE_FD");
+            unsetEnvQuiet("NX_UPDATE_NAME");
+            unsetEnvQuiet("NX_DLC_DIRS");
+            String prevCnt = Os.getenv("NX_DLC_COUNT");
+            if (prevCnt != null) {
+                try {
+                    int pc = Integer.parseInt(prevCnt);
+                    for (int k = 0; k < pc; k++) {
+                        unsetEnvQuiet("NX_DLC_FD_" + k);
+                        unsetEnvQuiet("NX_DLC_NAME_" + k);
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+            unsetEnvQuiet("NX_DLC_COUNT");
+
             ParcelFileDescriptor f = getContentResolver().openFileDescriptor(Uri.parse(gameUri()), "r");
             if (f == null) return false;
             Os.setenv("NX_GAME_FD", String.valueOf(f.detachFd()), true);
@@ -152,21 +281,465 @@ public class Launcher extends Activity {
             Os.setenv("NX_KEYS", keysFile(this, "prod.keys").getPath(), true);
             File tk = keysFile(this, "title.keys");
             if (tk.exists()) Os.setenv("NX_TITLE_KEYS", tk.getPath(), true);
+            else unsetEnvQuiet("NX_TITLE_KEYS");
+
+            if (updateUri() != null) {
+                ParcelFileDescriptor uf = getContentResolver().openFileDescriptor(Uri.parse(updateUri()), "r");
+                if (uf == null) return false;
+                Os.setenv("NX_UPDATE_FD", String.valueOf(uf.detachFd()), true);
+                Os.setenv("NX_UPDATE_NAME", updateName(), true);
+            }
+
+            Os.setenv("NX_DLC_DIRS", internalDlcDir().getPath() + ":" + externalDlcDir().getPath(), true);
+
+            List<SafDlc> saf = loadSafDlcs();
+            int idx = 0;
+            for (SafDlc d : saf) {
+                try {
+                    ParcelFileDescriptor df = getContentResolver().openFileDescriptor(Uri.parse(d.uri), "r");
+                    if (df != null) {
+                        Os.setenv("NX_DLC_FD_" + idx, String.valueOf(df.detachFd()), true);
+                        Os.setenv("NX_DLC_NAME_" + idx, d.name, true);
+                        idx++;
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+            if (idx > 0) Os.setenv("NX_DLC_COUNT", String.valueOf(idx), true);
             return true;
         } catch (Exception e) {
             return false;
         }
     }
 
-    void onGamePicked(Uri uri) {
+    static String regionLabel(String baseTid) {
+        if ("0100B61008208000".equalsIgnoreCase(baseTid)) return "USA";
+        if ("010014D00B89C000".equalsIgnoreCase(baseTid)) return "EUR";
+        if ("0100762006322000".equalsIgnoreCase(baseTid)) return "JPN";
+        return baseTid == null ? "" : baseTid;
+    }
+
+    String[] inspectUri(Uri uri, String name, String[] errOut) {
+        File pk = keysFile(this, "prod.keys");
+        File tk = keysFile(this, "title.keys");
+        try (ParcelFileDescriptor pfd = getContentResolver().openFileDescriptor(uri, "r")) {
+            if (pfd == null) {
+                if (errOut != null && errOut.length > 0) errOut[0] = "Cannot open file";
+                return null;
+            }
+            String[] info = Importer.inspect(pfd.getFd(), name, pk.getPath(), tk.exists() ? tk.getPath() : "");
+            if (info == null && errOut != null && errOut.length > 0) errOut[0] = Importer.error();
+            return info;
+        } catch (Exception e) {
+            if (errOut != null && errOut.length > 0) errOut[0] = String.valueOf(e.getMessage());
+            return null;
+        }
+    }
+
+    String resolveBaseTid() {
+        String tid = baseTid();
+        if (!tid.isEmpty()) return tid;
+        if (gameUri() == null || !hasKeys()) return "";
+        String[] info = inspectUri(Uri.parse(gameUri()), gameName(), null);
+        if (info != null && !info[4].isEmpty()) {
+            prefs().edit().putString("base_tid", info[4]).apply();
+            return info[4];
+        }
+        return "";
+    }
+
+    long documentSize(Uri uri) {
+        try (android.database.Cursor c = getContentResolver().query(uri, null, null, null, null)) {
+            if (c != null && c.moveToFirst()) {
+                int idx = c.getColumnIndex(OpenableColumns.SIZE);
+                if (idx >= 0 && !c.isNull(idx)) return c.getLong(idx);
+            }
+        } catch (Exception ignored) {
+        }
+        try (ParcelFileDescriptor pfd = getContentResolver().openFileDescriptor(uri, "r")) {
+            if (pfd != null) return pfd.getStatSize();
+        } catch (Exception ignored) {
+        }
+        return -1;
+    }
+
+    static String sanitizeFilename(String name) {
+        String s = name == null ? "dlc.nsp" : name.replace('/', '_').replace('\\', '_').replace('\0', '_').trim();
+        if (s.isEmpty() || s.equals(".") || s.equals("..")) s = "dlc.nsp";
+        if (!isContainerName(s)) s = s + ".nsp";
+        return s;
+    }
+
+    void requireKeysPrompt() {
+        new AlertDialog.Builder(this)
+                .setTitle(t("Faltan las claves", "Keys required"))
+                .setMessage(t("Primero elige prod.keys para verificar e instalar actualizaciones y DLCs.",
+                        "Choose prod.keys first so the launcher can verify and install updates and DLCs."))
+                .setPositiveButton(t("Elegir prod.keys", "Choose prod.keys"), new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface d, int w) {
+                        pick(PICK_KEYS, "*/*", true);
+                    }
+                })
+                .setNegativeButton(t("Cancelar", "Cancel"), null)
+                .show();
+    }
+
+    void onGamePicked(final Uri uri) {
         try {
             getContentResolver().takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
         } catch (Exception ignored) {
         }
-        String name = displayName(uri);
-        prefs().edit().putString("uri", uri.toString()).putString("name", name).apply();
+        final String name = displayName(uri);
+        if (!hasKeys()) {
+            prefs().edit().putString("uri", uri.toString()).putString("name", name).putString("base_tid", "").apply();
+            refresh();
+            return;
+        }
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                String[] err = new String[1];
+                final String[] info = inspectUri(uri, name, err);
+                final String errMsg = err[0];
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (info == null) {
+                            tell(t("Archivo no válido", "Invalid game file"),
+                                    t("No se pudo leer el archivo del juego:\n", "Could not read game file:\n") + errMsg);
+                            return;
+                        }
+                        String kind = info[0], baseId = info[1], updId = info[2], aocs = info[3], bbtagBase = info[4];
+                        if (baseId.isEmpty()) {
+                            if (!updId.isEmpty()) {
+                                tell(t("Es una actualización", "This is an update NSP"),
+                                        t("Este archivo es una actualización (" + updId + "), no el juego base.\nUsa la opción 'Actualización (.nsp)' -> Instalar.",
+                                                "This file is an update (" + updId + "), not the base game.\nUse 'Update (.nsp)' -> Install instead."));
+                            } else if (!aocs.isEmpty()) {
+                                tell(t("Es un DLC", "This is a DLC NSP"),
+                                        t("Este archivo es un DLC, no el juego base.\nUsa la opción 'DLC (.nsp)' -> Instalar.",
+                                                "This file is a DLC, not the base game.\nUse 'DLC (.nsp)' -> Install instead."));
+                            } else {
+                                tell(t("Sin juego base", "No base game found"),
+                                        t("El archivo elegido no contiene un juego base válido.",
+                                                "The selected file does not contain a valid base game."));
+                            }
+                            return;
+                        }
+                        if (bbtagBase.isEmpty()) {
+                            tell(t("Juego no compatible", "Unsupported game"),
+                                    t("Title ID no compatible: " + baseId + "\nSe esperaba BlazBlue: Cross Tag Battle (USA/EUR/JPN).",
+                                            "Unsupported Title ID: " + baseId + "\nExpected BlazBlue: Cross Tag Battle (USA/EUR/JPN)."));
+                            return;
+                        }
+                        boolean clearedUpdate = false;
+                        if (updateUri() != null && !updateTid().isEmpty()) {
+                            String updBase = updateTid().length() == 16 ? (updateTid().substring(0, 13) + "000") : "";
+                            if (!updBase.isEmpty() && !updBase.equalsIgnoreCase(bbtagBase)) {
+                                prefs().edit().remove("update_uri").remove("update_name").remove("update_tid").apply();
+                                clearedUpdate = true;
+                            }
+                        }
+                        prefs().edit().putString("uri", uri.toString()).putString("name", name)
+                                .putString("base_tid", bbtagBase).apply();
+                        refresh();
+                        if (clearedUpdate) {
+                            Toast.makeText(Launcher.this,
+                                    t("Actualización anterior quitada por cambio de región",
+                                            "Previous update removed due to region change"), Toast.LENGTH_LONG).show();
+                        }
+                        if (!prepared()) prepare();
+                    }
+                });
+            }
+        }).start();
+    }
+
+    void onUpdatePicked(final Uri uri) {
+        if (!hasKeys()) {
+            requireKeysPrompt();
+            return;
+        }
+        try {
+            getContentResolver().takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        } catch (Exception ignored) {
+        }
+        final String name = displayName(uri);
+        Toast.makeText(this, t("Verificando actualización…", "Verifying update…"), Toast.LENGTH_SHORT).show();
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                String[] err = new String[1];
+                final String[] info = inspectUri(uri, name, err);
+                final String errMsg = err[0];
+                final String currentBase = resolveBaseTid();
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (info == null) {
+                            tell(t("Actualización no válida", "Invalid update NSP"),
+                                    t("No se pudo verificar la actualización:\n", "Could not verify update:\n") + errMsg);
+                            return;
+                        }
+                        String baseId = info[1], updId = info[2], aocs = info[3], bbtagBase = info[4];
+                        if (updId.isEmpty()) {
+                            if (!aocs.isEmpty()) {
+                                tell(t("Es un DLC", "This is a DLC NSP"),
+                                        t("Este archivo es un DLC, no una actualización.\nUsa la opción 'DLC (.nsp)' -> Instalar.",
+                                                "This file is a DLC, not an update.\nUse 'DLC (.nsp)' -> Install instead."));
+                            } else if (!baseId.isEmpty()) {
+                                tell(t("Es el juego base", "This is a base game NSP"),
+                                        t("Este archivo es el juego base (" + baseId + "), no una actualización.",
+                                                "This file is a base game (" + baseId + "), not an update."));
+                            } else {
+                                tell(t("Sin actualización", "No update found"),
+                                        t("El archivo elegido no contiene una actualización de juego.",
+                                                "The selected file does not contain a game update."));
+                            }
+                            return;
+                        }
+                        if (bbtagBase.isEmpty()) {
+                            tell(t("Actualización no compatible", "Unsupported update"),
+                                    t("Title ID no compatible: " + updId + "\nSe esperaba una actualización de BlazBlue: Cross Tag Battle.",
+                                            "Unsupported Title ID: " + updId + "\nExpected a BlazBlue: Cross Tag Battle update."));
+                            return;
+                        }
+                        if (!currentBase.isEmpty() && !currentBase.equalsIgnoreCase(bbtagBase)) {
+                            tell(t("Región distinta", "Region mismatch"),
+                                    t("Esta actualización es de " + regionLabel(bbtagBase) + " (" + updId + "), pero tu juego base es de "
+                                                    + regionLabel(currentBase) + " (" + currentBase + ").",
+                                            "This update is " + regionLabel(bbtagBase) + " (" + updId + "), but your base game is "
+                                                    + regionLabel(currentBase) + " (" + currentBase + ")."));
+                            return;
+                        }
+                        prefs().edit()
+                                .putString("update_uri", uri.toString())
+                                .putString("update_name", name)
+                                .putString("update_tid", updId)
+                                .apply();
+                        refresh();
+                        Toast.makeText(Launcher.this,
+                                t("Actualización instalada: ", "Update installed: ") + name, Toast.LENGTH_LONG).show();
+                        if (gameUri() != null && hasAccess() && !prepared()) prepare();
+                    }
+                });
+            }
+        }).start();
+    }
+
+    void removeUpdate() {
+        String u = updateUri();
+        if (u == null) {
+            Toast.makeText(this, t("No hay actualización instalada", "No update installed"), Toast.LENGTH_SHORT).show();
+            return;
+        }
+        try {
+            getContentResolver().releasePersistableUriPermission(Uri.parse(u), Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        } catch (Exception ignored) {
+        }
+        prefs().edit().remove("update_uri").remove("update_name").remove("update_tid").apply();
         refresh();
-        if (hasKeys() && !prepared()) prepare();
+        Toast.makeText(this, t("Actualización quitada", "Update removed"), Toast.LENGTH_SHORT).show();
+    }
+
+    void onDlcsPicked(Intent data) {
+        if (!hasKeys()) {
+            requireKeysPrompt();
+            return;
+        }
+        final List<Uri> uris = new ArrayList<>();
+        if (data.getClipData() != null) {
+            for (int k = 0; k < data.getClipData().getItemCount(); k++) {
+                Uri u = data.getClipData().getItemAt(k).getUri();
+                if (u != null) uris.add(u);
+            }
+        } else if (data.getData() != null) {
+            uris.add(data.getData());
+        }
+        if (uris.isEmpty()) return;
+        Toast.makeText(this,
+                String.format(Locale.ROOT, t("Instalando %d archivo(s) DLC…", "Installing %d DLC file(s)…"), uris.size()),
+                Toast.LENGTH_SHORT).show();
+
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                final String currentBase = resolveBaseTid();
+                final List<SafDlc> safList = loadSafDlcs();
+                int installedFiles = 0;
+                int installedPacks = 0;
+                final List<String> skipped = new ArrayList<>();
+                File dstDir = internalDlcDir();
+
+                for (Uri u : uris) {
+                    String name = displayName(u);
+                    String[] err = new String[1];
+                    String[] info = inspectUri(u, name, err);
+                    if (info == null) {
+                        skipped.add(name + ": " + (err[0] != null ? err[0] : "unreadable"));
+                        continue;
+                    }
+                    String baseId = info[1], updId = info[2], aocs = info[3], bbtagBase = info[4];
+                    if (aocs.isEmpty()) {
+                        if (!updId.isEmpty())
+                            skipped.add(name + ": " + t("es una actualización (usa el botón Actualización)", "is an update NSP (use Update button)"));
+                        else if (!baseId.isEmpty())
+                            skipped.add(name + ": " + t("es el juego base", "is a base game NSP"));
+                        else
+                            skipped.add(name + ": " + t("no contiene DLC", "contains no DLC"));
+                        continue;
+                    }
+                    if (bbtagBase.isEmpty()) {
+                        skipped.add(name + ": " + t("no es un DLC de BBTAG (" + aocs + ")", "not a BBTAG DLC (" + aocs + ")"));
+                        continue;
+                    }
+                    if (!currentBase.isEmpty() && !currentBase.equalsIgnoreCase(bbtagBase)) {
+                        skipped.add(name + ": " + t("región " + regionLabel(bbtagBase) + " distinta al juego base " + regionLabel(currentBase),
+                                "region " + regionLabel(bbtagBase) + " does not match base game " + regionLabel(currentBase)));
+                        continue;
+                    }
+                    int packCount = aocs.split(",").length;
+                    long sz = documentSize(u);
+                    if (sz >= 0 && sz <= MAX_COPY_DLC_BYTES) {
+                        String safeName = sanitizeFilename(name);
+                        File dest = new File(dstDir, safeName);
+                        File tmp = new File(dstDir, safeName + ".tmp");
+                        try (InputStream in = getContentResolver().openInputStream(u);
+                             OutputStream out = new FileOutputStream(tmp)) {
+                            if (in == null) throw new java.io.IOException("cannot open input stream");
+                            byte[] buf = new byte[65536];
+                            int r;
+                            while ((r = in.read(buf)) > 0) out.write(buf, 0, r);
+                        } catch (Exception e) {
+                            tmp.delete();
+                            skipped.add(name + ": " + e.getMessage());
+                            continue;
+                        }
+                        if (dest.exists()) dest.delete();
+                        if (!tmp.renameTo(dest)) {
+                            tmp.delete();
+                            skipped.add(name + ": " + t("no se pudo guardar", "could not save file"));
+                            continue;
+                        }
+                        installedFiles++;
+                        installedPacks += packCount;
+                    } else {
+                        try {
+                            getContentResolver().takePersistableUriPermission(u, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                        } catch (Exception ignored) {
+                        }
+                        String uriStr = u.toString();
+                        for (int i = safList.size() - 1; i >= 0; i--) {
+                            if (safList.get(i).uri.equals(uriStr) || safList.get(i).name.equalsIgnoreCase(name)) {
+                                safList.remove(i);
+                            }
+                        }
+                        safList.add(new SafDlc(uriStr, name, aocs));
+                        installedFiles++;
+                        installedPacks += packCount;
+                    }
+                }
+                saveSafDlcs(safList);
+                final int okFiles = installedFiles;
+                final int okPacks = installedPacks;
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        refresh();
+                        StringBuilder msg = new StringBuilder();
+                        if (okFiles > 0) {
+                            msg.append(String.format(Locale.ROOT,
+                                    t("Instalados %d archivo(s) DLC (%d contenido(s)).\nTotal instalados: %d.",
+                                            "Installed %d DLC file(s) (%d pack(s)).\nTotal installed: %d."),
+                                    okFiles, okPacks, totalDlcCount()));
+                        } else {
+                            msg.append(t("No se instaló ningún DLC.", "No DLC was installed."));
+                        }
+                        if (!skipped.isEmpty()) {
+                            msg.append("\n\n").append(t("Omitidos:", "Skipped:")).append("\n");
+                            for (int i = 0; i < Math.min(skipped.size(), 10); i++) {
+                                msg.append("• ").append(skipped.get(i)).append("\n");
+                            }
+                            if (skipped.size() > 10) {
+                                msg.append("… +").append(skipped.size() - 10);
+                            }
+                        }
+                        tell(t("DLC (.nsp)", "DLC (.nsp)"), msg.toString().trim());
+                    }
+                });
+            }
+        }).start();
+    }
+
+    void manageDlcs() {
+        final List<File> internalFiles = listDirDlcs(internalDlcDir());
+        final List<File> externalFiles = hasAccess() ? listDirDlcs(externalDlcDir()) : new ArrayList<File>();
+        final List<SafDlc> safDlcs = loadSafDlcs();
+        final List<String> labels = new ArrayList<>();
+        final List<Object> refs = new ArrayList<>();
+
+        for (File f : internalFiles) {
+            labels.add(f.getName());
+            refs.add(f);
+        }
+        for (File f : externalFiles) {
+            labels.add(f.getName() + " [sdcard/dlc]");
+            refs.add(f);
+        }
+        for (SafDlc d : safDlcs) {
+            labels.add(d.name + " [linked]");
+            refs.add(d);
+        }
+        if (labels.isEmpty()) {
+            Toast.makeText(this, t("No hay DLCs instalados", "No DLCs installed"), Toast.LENGTH_SHORT).show();
+            return;
+        }
+        final String[] items = labels.toArray(new String[0]);
+        new AlertDialog.Builder(this)
+                .setTitle(String.format(Locale.ROOT, t("DLC instalados (%d) — pulsa para quitar",
+                        "Installed DLCs (%d) — tap to remove"), items.length))
+                .setItems(items, new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        final Object ref = refs.get(which);
+                        final String label = items[which];
+                        new AlertDialog.Builder(Launcher.this)
+                                .setTitle(t("Quitar DLC", "Remove DLC"))
+                                .setMessage(label)
+                                .setPositiveButton(t("Quitar", "Remove"), new DialogInterface.OnClickListener() {
+                                    @Override
+                                    public void onClick(DialogInterface d2, int w2) {
+                                        if (ref instanceof File) {
+                                            ((File) ref).delete();
+                                        } else if (ref instanceof SafDlc) {
+                                            SafDlc sd = (SafDlc) ref;
+                                            List<SafDlc> cur = loadSafDlcs();
+                                            for (int i = cur.size() - 1; i >= 0; i--) {
+                                                if (cur.get(i).uri.equals(sd.uri)) cur.remove(i);
+                                            }
+                                            saveSafDlcs(cur);
+                                        }
+                                        refresh();
+                                        Toast.makeText(Launcher.this, t("DLC quitado", "DLC removed"), Toast.LENGTH_SHORT).show();
+                                    }
+                                })
+                                .setNegativeButton(t("Cancelar", "Cancel"), null)
+                                .show();
+                    }
+                })
+                .setNeutralButton(t("Quitar todos", "Remove all"), new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        for (File f : internalFiles) f.delete();
+                        for (File f : externalFiles) f.delete();
+                        saveSafDlcs(new ArrayList<SafDlc>());
+                        refresh();
+                        Toast.makeText(Launcher.this, t("Todos los DLCs quitados", "All DLCs removed"), Toast.LENGTH_SHORT).show();
+                    }
+                })
+                .setPositiveButton(t("Cerrar", "Close"), null)
+                .show();
     }
 
     void onIconPicked(Uri uri) {
@@ -430,12 +1003,53 @@ public class Launcher extends Activity {
         refresh();
     }
 
+    void showAddons() {
+        if (updateLabel != null) {
+            String u = updateName();
+            updateLabel.setText(updateUri() == null || u.isEmpty()
+                    ? t("Actualización (.nsp): Ninguna", "Update (.nsp): None")
+                    : t("Actualización (.nsp): ", "Update (.nsp): ") + u);
+        }
+        if (dlcLabel != null) {
+            int n = totalDlcCount();
+            dlcLabel.setText(n == 0
+                    ? t("DLC (.nsp): Ninguno", "DLC (.nsp): None")
+                    : String.format(Locale.ROOT, t("DLC (.nsp): %d instalado(s)", "DLC (.nsp): %d installed"), n));
+        }
+    }
+
     boolean readyToPlay() {
         if (!hasAccess()) {
             askAccess();
             return false;
         }
         if (gameUri() != null) {
+            if (!gameReadable()) {
+                pick(PICK_GAME, "*/*", false);
+                return false;
+            }
+            if (updateUri() != null && !uriReadable(updateUri())) {
+                new AlertDialog.Builder(this)
+                        .setTitle(t("Actualización no disponible", "Update file unavailable"))
+                        .setMessage(t("No se puede leer la actualización instalada (" + updateName()
+                                        + "). Quítala o vuelve a instalarla.",
+                                "The installed update (" + updateName() + ") can no longer be read. Remove or reinstall it."))
+                        .setPositiveButton(t("Reinstalar", "Reinstall"), new DialogInterface.OnClickListener() {
+                            @Override
+                            public void onClick(DialogInterface d, int w) {
+                                pick(PICK_UPDATE, "*/*", false);
+                            }
+                        })
+                        .setNeutralButton(t("Quitar", "Remove"), new DialogInterface.OnClickListener() {
+                            @Override
+                            public void onClick(DialogInterface d, int w) {
+                                removeUpdate();
+                            }
+                        })
+                        .setNegativeButton(t("Cancelar", "Cancel"), null)
+                        .show();
+                return false;
+            }
             if (!hasKeys()) pick(PICK_KEYS, "*/*", true);
             else if (!prepared()) prepare();
             else return true;
@@ -503,6 +1117,74 @@ public class Launcher extends Activity {
                         pick(PICK_GAME, "*/*", false);
                     }
                 });
+
+        LinearLayout updRow = new LinearLayout(this);
+        updRow.setOrientation(LinearLayout.HORIZONTAL);
+        updRow.setGravity(Gravity.CENTER_VERTICAL);
+        updRow.setPadding(0, dp(4), 0, dp(4));
+        updateLabel = new TextView(this);
+        updateLabel.setTextColor(Color.WHITE);
+        updateLabel.setTextSize(17);
+        updRow.addView(updateLabel, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+        Button updInstall = new Button(this);
+        updInstall.setAllCaps(false);
+        updInstall.setMinWidth(dp(88));
+        updInstall.setText(t("Instalar", "Install"));
+        updRow.addView(updInstall);
+        Button updRemove = new Button(this);
+        updRemove.setAllCaps(false);
+        updRemove.setMinWidth(dp(88));
+        updRemove.setText(t("Quitar", "Remove"));
+        updRow.addView(updRemove);
+        updInstall.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (!hasKeys()) requireKeysPrompt();
+                else pick(PICK_UPDATE, "*/*", false);
+            }
+        });
+        updRemove.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                removeUpdate();
+            }
+        });
+        root.addView(updRow);
+
+        LinearLayout dlcRow = new LinearLayout(this);
+        dlcRow.setOrientation(LinearLayout.HORIZONTAL);
+        dlcRow.setGravity(Gravity.CENTER_VERTICAL);
+        dlcRow.setPadding(0, dp(4), 0, dp(4));
+        dlcLabel = new TextView(this);
+        dlcLabel.setTextColor(Color.WHITE);
+        dlcLabel.setTextSize(17);
+        dlcRow.addView(dlcLabel, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+        Button dlcInstall = new Button(this);
+        dlcInstall.setAllCaps(false);
+        dlcInstall.setMinWidth(dp(88));
+        dlcInstall.setText(t("Instalar", "Install"));
+        dlcRow.addView(dlcInstall);
+        Button dlcManage = new Button(this);
+        dlcManage.setAllCaps(false);
+        dlcManage.setMinWidth(dp(88));
+        dlcManage.setText(t("Gestionar", "Manage"));
+        dlcRow.addView(dlcManage);
+        dlcInstall.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (!hasKeys()) requireKeysPrompt();
+                else pick(PICK_DLC, "*/*", true);
+            }
+        });
+        dlcManage.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                manageDlcs();
+            }
+        });
+        root.addView(dlcRow);
+        showAddons();
+
         addRow(root, t("Claves (prod.keys)", "Keys (prod.keys)"), t("Elegir", "Choose"), new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -664,6 +1346,7 @@ public class Launcher extends Activity {
                 if (o.values[k].equals(v)) o.pick = k;
         }
         updateButtons(getWindow().getDecorView());
+        showAddons();
         if (!hasAccess()) {
             status.setText(t("Hace falta el permiso de acceso a todos los archivos para leer los datos del juego.",
                     "All-files access is needed to read the game data."));
@@ -671,11 +1354,14 @@ public class Launcher extends Activity {
         } else if (gameUri() != null && !gameReadable()) {
             status.setText(t("No se puede leer el archivo del juego seleccionado: ", "Selected game file cannot be read: ") + gameName());
             play.setText(t("Elegir juego", "Choose game"));
+        } else if (gameUri() != null && updateUri() != null && !uriReadable(updateUri())) {
+            status.setText(t("No se puede leer la actualización seleccionada: ", "Selected update cannot be read: ") + updateName());
+            play.setText(t("Revisar actualización", "Fix update"));
         } else if (gameUri() != null && !hasKeys()) {
             status.setText(t("Falta prod.keys para preparar el juego.", "prod.keys is needed to prepare the game."));
             play.setText(t("Elegir prod.keys", "Choose prod.keys"));
         } else if (gameUri() != null && !prepared()) {
-            status.setText(t("Juego listo para preparar: ", "Game ready to prepare: ") + gameName());
+            status.setText(t("Juego listo para preparar: ", "Game ready to prepare: ") + expectedImportKey());
             play.setText(t("Preparar y Jugar", "Prepare & Play"));
         } else if (!hasData()) {
             if (gameUri() == null && dataDir().exists() && !hasFolderData()
@@ -688,7 +1374,11 @@ public class Launcher extends Activity {
             }
             play.setText(t("Elegir juego", "Choose game"));
         } else {
-            status.setText(t("Datos listos: ", "Data ready: ") + (gameUri() != null ? gameName() : dataDir().getPath()));
+            String summary = gameUri() != null ? gameName() : dataDir().getPath();
+            if (gameUri() != null && updateUri() != null) summary += " + " + t("Actualización", "Update");
+            int dlcN = totalDlcCount();
+            if (dlcN > 0) summary += " + " + dlcN + " DLC";
+            status.setText(t("Datos listos: ", "Data ready: ") + summary);
             play.setText(t("Jugar", "Play"));
         }
     }
@@ -713,6 +1403,14 @@ public class Launcher extends Activity {
         if (result != RESULT_OK || data == null) return;
         if (request == PICK_GAME && data.getData() != null) {
             onGamePicked(data.getData());
+            return;
+        }
+        if (request == PICK_UPDATE && data.getData() != null) {
+            onUpdatePicked(data.getData());
+            return;
+        }
+        if (request == PICK_DLC) {
+            onDlcsPicked(data);
             return;
         }
         if (request == PICK_KEYS) {

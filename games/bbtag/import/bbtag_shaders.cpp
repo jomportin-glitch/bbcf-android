@@ -199,14 +199,30 @@ void parse_bnsh(const std::string& name, const std::vector<uint8_t>& data,
     }
 }
 
-void collect_recursive(const nxi::GameImage& game, const std::string& dir,
-                       std::vector<std::pair<std::string, nxi::GameImage::Entry>>& out) {
+struct ShaderItem {
+    std::string name;
+    nxi::GameImage::Entry entry;
+    int aoc_index = -1;  // -1 = main RomFS, >= 0 = AOC index
+};
+
+void collect_recursive(const nxi::GameImage& game, const std::string& dir, std::vector<ShaderItem>& out) {
     for (const auto& item : game.list(dir)) {
         std::string full = dir.empty() ? item.first : dir + "/" + item.first;
         if (item.second.dir) {
             collect_recursive(game, full, out);
         } else if (is_shader_name(item.first)) {
-            out.push_back({item.first, item.second});
+            out.push_back({item.first, item.second, -1});
+        }
+    }
+}
+
+void collect_aoc_recursive(const nxi::GameImage& game, int aoc, const std::string& dir, std::vector<ShaderItem>& out) {
+    for (const auto& item : game.aoc_list(aoc, dir)) {
+        std::string full = dir.empty() ? item.first : dir + "/" + item.first;
+        if (item.second.dir) {
+            collect_aoc_recursive(game, aoc, full, out);
+        } else if (is_shader_name(item.first)) {
+            out.push_back({item.first, item.second, aoc});
         }
     }
 }
@@ -219,16 +235,20 @@ long extract_shaders(const nxi::GameImage& game, const std::string& out_dir,
         make_dir(out_dir);
 
         // In BlazBlue Cross Tag Battle (Switch), shaders live in RomFS under shader or data/shader or gzip/shader.
-        std::vector<std::pair<std::string, nxi::GameImage::Entry>> shader_entries;
+        std::vector<ShaderItem> shader_entries;
         for (const char* dir : {"gzip/shader", "GZIP/SHADER", "data/shader", "DATA/SHADER", "shader", "SHADER"}) {
             auto list = game.list(dir);
             for (const auto& item : list) {
-                if (!item.second.dir && is_shader_name(item.first)) shader_entries.push_back(item);
+                if (!item.second.dir && is_shader_name(item.first)) shader_entries.push_back({item.first, item.second, -1});
             }
             if (!shader_entries.empty()) break;
         }
         if (shader_entries.empty()) {
             collect_recursive(game, "", shader_entries);
+        }
+        // Also collect any shaders shipped in installed DLC / AOC RomFSes.
+        for (int aoc : game.aoc_indices()) {
+            collect_aoc_recursive(game, aoc, "", shader_entries);
         }
         if (shader_entries.empty()) {
             throw Fail("no .bnshgz / .bnsh files found in RomFS (is it BlazBlue: Cross Tag Battle?)");
@@ -244,18 +264,20 @@ long extract_shaders(const nxi::GameImage& game, const std::string& out_dir,
         for (size_t i = 0; i < shader_entries.size(); i++) {
             if (progress) progress(int(i), int(shader_entries.size()));
             const auto& item = shader_entries[i];
-            raw.resize(size_t(item.second.size));
-            if (game.read(item.second, 0, raw.data(), raw.size()) != raw.size()) {
-                throw Fail("cannot read " + item.first);
+            raw.resize(size_t(item.entry.size));
+            uint64_t got = item.aoc_index >= 0 ? game.aoc_read(item.aoc_index, item.entry, 0, raw.data(), raw.size())
+                                               : game.read(item.entry, 0, raw.data(), raw.size());
+            if (got != raw.size()) {
+                throw Fail("cannot read " + item.name);
             }
             if (raw.size() >= 2 && raw[0] == 0x1F && raw[1] == 0x8B) {
                 std::string zerr;
                 if (!gunzip(raw, inflated, zerr)) {
-                    throw Fail("cannot decompress " + item.first + ": " + zerr);
+                    throw Fail("cannot decompress " + item.name + ": " + zerr);
                 }
-                parse_bnsh(item.first, inflated, gdir, seen, stages);
+                parse_bnsh(item.name, inflated, gdir, seen, stages);
             } else {
-                parse_bnsh(item.first, raw, gdir, seen, stages);
+                parse_bnsh(item.name, raw, gdir, seen, stages);
             }
         }
 
