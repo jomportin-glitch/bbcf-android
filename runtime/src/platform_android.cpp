@@ -697,7 +697,8 @@ void reload_config_from_disk(bool reset_speed) {
                           "NX_TOUCH_SHOW", "NX_TOUCH_HIDE", "NX_TOUCH_SIZE", "NX_TOUCH_OPACITY",
                           "NX_TOUCH_MIRROR", "NX_TOUCH_LAYOUT", "NX_TOUCH_MACROS", "NX_TOUCH_LABELS",
                           "NX_TOUCH_STICK_MODE", "NX_TOUCH_STICK_DPAD", "NX_TOUCH_DIAG",
-                          "NX_SLOWMO_MODE", "NX_SLOWMO_SPEED", "NX_FRAME_CTRL", "NX_FRAME_STEP", "NX_REWIND_BUFFER"})
+                          "NX_SLOWMO_MODE", "NX_SLOWMO_SPEED", "NX_FRAME_CTRL", "NX_FRAME_STEP",
+                          "NX_REWIND_BUFFER", "NX_REWIND_QUALITY"})
         unsetenv(k);
     std::ifstream f(nx::plat::g_root + "/config.txt");
     std::string line;
@@ -709,7 +710,8 @@ void reload_config_from_disk(bool reset_speed) {
             const std::string value = line.substr(eq + 1);
             const bool refresh = key == "NX_STRETCH" || key == "NX_SHOW_FPS" || key == "NX_FRAMESKIP" ||
                                  key == "NX_GAMEPAD_LAYOUT" || key == "NX_GAMEPAD_BINDS" ||
-                                 key == "NX_FRAME_CTRL" || key == "NX_FRAME_STEP" || key == "NX_REWIND_BUFFER" ||
+                                 key == "NX_FRAME_CTRL" || key == "NX_FRAME_STEP" ||
+                                 key == "NX_REWIND_BUFFER" || key == "NX_REWIND_QUALITY" ||
                                  key.rfind("NX_TOUCH_", 0) == 0 || key.rfind("NX_SLOWMO_", 0) == 0;
             setenv(key.c_str(), value.c_str(), refresh ? 1 : 0);
         }

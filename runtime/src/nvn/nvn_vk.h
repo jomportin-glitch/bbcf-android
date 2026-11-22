@@ -82,7 +82,8 @@ bool present_pass_failed();   // the pass could not be made: frames are blitted,
 GpuImage* present_pass_test_target();  // NX_PRESENT_TEST: an offscreen "display" for the pass (headless dumps)
 // Visual frame-history ring buffer (nvn_present.cpp) for frame-by-frame visual rewind while paused.
 int present_history_capacity();
-void present_history_sync(int want_frames);
+int present_history_quality();
+void present_history_sync(int want_frames, int want_quality);
 void present_history_capture(VkCommandBuffer cb, GpuImage& src, const int32_t* crop);
 GpuImage* present_history_image(int rewind_offset);
 // nvn_bc.cpp: BC textures decoded on the CPU where the GPU has no textureCompressionBC (NX_FORCE_BC_DECODE=1 anyway).

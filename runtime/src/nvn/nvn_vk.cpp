@@ -735,13 +735,15 @@ void gpu_present(uint64_t texture, const int32_t* crop, bool is_paused_redraw) {
         return;
     }
     const int want_hist = plat::rewind_buffer_frames();
+    const int want_qual = plat::rewind_buffer_quality();
     const int cur_hist = present_history_capacity();
-    if (want_hist != cur_hist) {
+    const int cur_qual = present_history_quality();
+    if (want_hist != cur_hist || (want_hist > 0 && want_qual != cur_qual)) {
         if (cur_hist > 0) {
             if (async_gpu()) frame_wait_all();
             p_vkDeviceWaitIdle(g_device);
         }
-        present_history_sync(want_hist);
+        present_history_sync(want_hist, want_qual);
     }
     uint32_t index = 0;
     VkSemaphore acquired = async_gpu() ? frame_acquire_semaphore() : g_acquired;

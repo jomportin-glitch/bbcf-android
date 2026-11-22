@@ -719,6 +719,11 @@ public class GameActivity extends NativeActivity {
                 new String[] {"0", "90", "180", "300", "600"},
                 new String[] {"Desactivado", "1.5s (90f)", "3s (180f)", "5s (300f)", "10s (600f)"},
                 new String[] {"Off", "1.5s (90f)", "3s (180f)", "5s (300f)", "10s (600f)"}, "300", true);
+        addLiveCycleRow(body, "NX_REWIND_QUALITY",
+                t("Calidad del rebobinado", "Visual rewind quality"),
+                new String[] {"2", "1", "0"},
+                new String[] {"Nativa (720p)", "Alta (540p)", "Compacta (288p)"},
+                new String[] {"Native (720p)", "High (540p)", "Compact (288p)"}, "2", true);
         addLiveCycleRow(body, "NX_GAMEPAD_LAYOUT",
                 t("Mando físico", "Physical gamepad"),
                 new String[] {"0", "1"},

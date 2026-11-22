@@ -1021,6 +1021,10 @@ public class Launcher extends Activity {
                 new String[] {"0", "90", "180", "300", "600"},
                 new String[] {"Desactivado", "1.5s (90f)", "3s (180f)", "5s (300f)", "10s (600f)"},
                 new String[] {"Off", "1.5s (90f)", "3s (180f)", "5s (300f)", "10s (600f)"}, 3));
+        options.add(new Option("NX_REWIND_QUALITY", "Calidad del rebobinado visual", "Visual rewind quality",
+                new String[] {"2", "1", "0"},
+                new String[] {"Nativa (720p)", "Alta (540p)", "Compacta (288p)"},
+                new String[] {"Native (720p)", "High (540p)", "Compact (288p)"}, 0));
         options.add(new Option("NX_GAMEPAD_LAYOUT", "Botones del mando físico", "Physical gamepad buttons",
                 new String[] {"0", "1"},
                 new String[] {"Nintendo (A dcha, B abajo)", "Xbox / PC (A abajo, B dcha)"},

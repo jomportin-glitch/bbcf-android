@@ -337,6 +337,7 @@ std::shared_ptr<const TouchSnapshot> build_snapshot() {
     } else {
         c.rewind_frames = (c.frame_ctrl || is_bbtag) ? 300 : 0;
     }
+    c.rewind_quality = std::clamp(env_int("NX_REWIND_QUALITY", 2), 0, 2);
 
     const float scale = float(std::clamp(env_int("NX_TOUCH_SIZE", 100), 50, 160)) / 100.0f;
     if (l) {
@@ -552,6 +553,7 @@ uint64_t game_speed_gen() { return g_speed_gen.load(std::memory_order_acquire); 
 bool frame_controls_enabled() { return ensure_snapshot()->frame_ctrl; }
 int frame_step_count() { return ensure_snapshot()->frame_step; }
 int rewind_buffer_frames() { return ensure_snapshot()->rewind_frames; }
+int rewind_buffer_quality() { return ensure_snapshot()->rewind_quality; }
 bool rewind_buffer_enabled() { return ensure_snapshot()->rewind_frames > 0; }
 
 bool frame_paused() {

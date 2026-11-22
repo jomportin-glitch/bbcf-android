@@ -159,14 +159,16 @@ struct Pass {
     VkFramebuffer inter_fb = VK_NULL_HANDLE;
     uint32_t inter_w = 0, inter_h = 0;
     bool fsr_logged = false;
-    // Visual frame-history ring buffer (dynamically sized via NX_REWIND_BUFFER: 90/180/300 @ 512x288, 600 @ 384x216).
-    VkDeviceMemory hist_mem = VK_NULL_HANDLE;
+    // Visual frame-history ring buffer (chunked VkDeviceMemory; quality 0=512x288, 1=960x540, 2=1280x720).
+    std::vector<VkDeviceMemory> hist_mems;
     std::vector<GpuImage> hist_imgs;
     int hist_cap = 0;
+    int hist_req_quality = -1;
     uint32_t hist_w = 0, hist_h = 0;
     int hist_head = 0;
     int hist_count = 0;
     int hist_failed_cap = 0;
+    int hist_failed_qual = -1;
 } g;
 
 bool fsr_on() {
@@ -608,7 +610,8 @@ GpuImage* present_pass_test_target() {
     return &img;
 }
 
-int present_history_capacity() { return g.hist_mem ? g.hist_cap : 0; }
+int present_history_capacity() { return !g.hist_mems.empty() ? g.hist_cap : 0; }
+int present_history_quality() { return !g.hist_mems.empty() ? g.hist_req_quality : -1; }
 
 static void destroy_history() {
     VkDevice d = vk_device();
@@ -617,9 +620,12 @@ static void destroy_history() {
         if (img.image) p_vkDestroyImage(d, img.image, nullptr);
     }
     g.hist_imgs.clear();
-    if (g.hist_mem) p_vkFreeMemory(d, g.hist_mem, nullptr);
-    g.hist_mem = VK_NULL_HANDLE;
+    for (VkDeviceMemory m : g.hist_mems) {
+        if (m) p_vkFreeMemory(d, m, nullptr);
+    }
+    g.hist_mems.clear();
     g.hist_cap = 0;
+    g.hist_req_quality = -1;
     g.hist_w = 0;
     g.hist_h = 0;
     g.hist_head = 0;
@@ -628,22 +634,7 @@ static void destroy_history() {
     plat::reset_frame_rewind();
 }
 
-void present_history_sync(int want_frames) {
-    if (want_frames <= 0) {
-        if (g.hist_mem) destroy_history();
-        g.hist_failed_cap = 0;
-        return;
-    }
-    if (g.hist_mem && g.hist_cap == want_frames) return;
-    if (!g.hist_mem && g.hist_failed_cap == want_frames) return;
-    if (g.hist_mem) destroy_history();
-    VkDevice d = vk_device();
-    if (!d) return;
-
-    // 600 frames (10s) uses 384x216 (~199 MB); <= 300 frames (1.5s..5s) uses 512x288 (~53..177 MB).
-    const uint32_t w = (want_frames > 360) ? 384u : 512u;
-    const uint32_t h = (want_frames > 360) ? 216u : 288u;
-
+static bool try_alloc_history(VkDevice d, int want_frames, uint32_t w, uint32_t h, int req_quality) {
     VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     ci.imageType = VK_IMAGE_TYPE_2D;
     ci.format = VK_FORMAT_R8G8B8A8_UNORM;
@@ -659,62 +650,100 @@ void present_history_sync(int want_frames) {
     for (int i = 0; i < want_frames; i++) {
         if (p_vkCreateImage(d, &ci, nullptr, &g.hist_imgs[size_t(i)].image) != VK_SUCCESS) {
             destroy_history();
-            g.hist_failed_cap = want_frames;
-            return;
+            return false;
         }
         if (i == 0) p_vkGetImageMemoryRequirements(d, g.hist_imgs[0].image, &req);
     }
     const uint64_t align = std::max<uint64_t>(req.alignment, 4096);
     const uint64_t stride = (req.size + align - 1) & ~(align - 1);
-    VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-    ai.allocationSize = stride * uint64_t(want_frames);
-    ai.memoryTypeIndex = memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    if (p_vkAllocateMemory(d, &ai, nullptr, &g.hist_mem) != VK_SUCCESS) {
-        destroy_history();
-        g.hist_failed_cap = want_frames;
-        log("nvn/vk: frame history allocation failed (%d frames, %.1f MB)", want_frames,
-            double(ai.allocationSize) / (1024.0 * 1024.0));
-        return;
-    }
-    for (int i = 0; i < want_frames; i++) {
-        GpuImage& img = g.hist_imgs[size_t(i)];
-        if (p_vkBindImageMemory(d, img.image, g.hist_mem, stride * uint64_t(i)) != VK_SUCCESS) {
+    const uint32_t mem_type = memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    // Chunk allocations at <= 128 MB each so drivers with smaller maxMemoryAllocationSize handle 300-600 HD frames safely.
+    constexpr uint64_t kMaxChunkBytes = 128ull << 20;
+    const int per_chunk = std::max(1, int(kMaxChunkBytes / std::max<uint64_t>(stride, 1)));
+    uint64_t total_bytes = 0;
+
+    for (int base = 0; base < want_frames; base += per_chunk) {
+        int cnt = std::min(per_chunk, want_frames - base);
+        VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        ai.allocationSize = stride * uint64_t(cnt);
+        ai.memoryTypeIndex = mem_type;
+        VkDeviceMemory mem = VK_NULL_HANDLE;
+        if (p_vkAllocateMemory(d, &ai, nullptr, &mem) != VK_SUCCESS) {
             destroy_history();
-            g.hist_failed_cap = want_frames;
-            return;
+            return false;
         }
-        VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-        vi.image = img.image;
-        vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
-        vi.format = ci.format;
-        vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        if (p_vkCreateImageView(d, &vi, nullptr, &img.view) != VK_SUCCESS) {
-            destroy_history();
-            g.hist_failed_cap = want_frames;
-            return;
+        g.hist_mems.push_back(mem);
+        total_bytes += ai.allocationSize;
+        for (int j = 0; j < cnt; j++) {
+            GpuImage& img = g.hist_imgs[size_t(base + j)];
+            if (p_vkBindImageMemory(d, img.image, mem, stride * uint64_t(j)) != VK_SUCCESS) {
+                destroy_history();
+                return false;
+            }
+            VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+            vi.image = img.image;
+            vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+            vi.format = ci.format;
+            vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            if (p_vkCreateImageView(d, &vi, nullptr, &img.view) != VK_SUCCESS) {
+                destroy_history();
+                return false;
+            }
+            img.format = ci.format;
+            img.width = w;
+            img.height = h;
+            img.levels = 1;
+            img.layers = 1;
+            img.view_type = VK_IMAGE_VIEW_TYPE_2D;
+            img.aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+            img.layout = VK_IMAGE_LAYOUT_UNDEFINED;
         }
-        img.format = ci.format;
-        img.width = w;
-        img.height = h;
-        img.levels = 1;
-        img.layers = 1;
-        img.view_type = VK_IMAGE_VIEW_TYPE_2D;
-        img.aspect = VK_IMAGE_ASPECT_COLOR_BIT;
-        img.layout = VK_IMAGE_LAYOUT_UNDEFINED;
     }
     g.hist_cap = want_frames;
+    g.hist_req_quality = req_quality;
     g.hist_w = w;
     g.hist_h = h;
     g.hist_head = 0;
     g.hist_count = 0;
     g.hist_failed_cap = 0;
+    g.hist_failed_qual = -1;
     plat::set_frame_history_count(0);
-    log("nvn/vk: frame history ring allocated (%d frames @ %ux%u, %.1f MB)", want_frames, w, h,
-        double(ai.allocationSize) / (1024.0 * 1024.0));
+    log("nvn/vk: frame history ring allocated (%d frames @ %ux%u, %.1f MB in %zu chunk(s))", want_frames, w, h,
+        double(total_bytes) / (1024.0 * 1024.0), g.hist_mems.size());
+    return true;
+}
+
+void present_history_sync(int want_frames, int want_quality) {
+    want_quality = std::clamp(want_quality, 0, 2);
+    if (want_frames <= 0) {
+        if (!g.hist_mems.empty()) destroy_history();
+        g.hist_failed_cap = 0;
+        g.hist_failed_qual = -1;
+        return;
+    }
+    if (!g.hist_mems.empty() && g.hist_cap == want_frames && g.hist_req_quality == want_quality) return;
+    if (g.hist_mems.empty() && g.hist_failed_cap == want_frames && g.hist_failed_qual == want_quality) return;
+    if (!g.hist_mems.empty()) destroy_history();
+    VkDevice d = vk_device();
+    if (!d) return;
+
+    static constexpr uint32_t kTierW[3] = {512u, 960u, 1280u};
+    static constexpr uint32_t kTierH[3] = {288u, 540u, 720u};
+    // Try requested quality first; gracefully step down if device VRAM cannot hold the full resolution.
+    for (int q = want_quality; q >= 0; q--) {
+        if (try_alloc_history(d, want_frames, kTierW[q], kTierH[q], want_quality)) {
+            if (q < want_quality)
+                log("nvn/vk: frame history stepped down from quality %d to %ux%u", want_quality, kTierW[q], kTierH[q]);
+            return;
+        }
+    }
+    g.hist_failed_cap = want_frames;
+    g.hist_failed_qual = want_quality;
+    log("nvn/vk: frame history allocation failed (%d frames, quality %d)", want_frames, want_quality);
 }
 
 void present_history_capture(VkCommandBuffer cb, GpuImage& src, const int32_t* crop) {
-    if (!g.hist_mem || g.hist_cap <= 0 || !src.image || !src.width || !src.height) return;
+    if (g.hist_mems.empty() || g.hist_cap <= 0 || !src.image || !src.width || !src.height) return;
     transition(cb, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     GpuImage& dst = g.hist_imgs[size_t(g.hist_head)];
     transition(cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
@@ -730,8 +759,9 @@ void present_history_capture(VkCommandBuffer cb, GpuImage& src, const int32_t* c
     blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     blit.dstOffsets[0] = {0, 0, 0};
     blit.dstOffsets[1] = {int32_t(g.hist_w), int32_t(g.hist_h), 1};
+    const VkFilter filter = (cw == int32_t(g.hist_w) && ch == int32_t(g.hist_h)) ? VK_FILTER_NEAREST : VK_FILTER_LINEAR;
     p_vkCmdBlitImage(cb, src.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst.image,
-                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
+                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, filter);
     transition(cb, dst, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     g.hist_head = (g.hist_head + 1) % g.hist_cap;
     if (g.hist_count < g.hist_cap) g.hist_count++;
@@ -739,7 +769,7 @@ void present_history_capture(VkCommandBuffer cb, GpuImage& src, const int32_t* c
 }
 
 GpuImage* present_history_image(int rewind_offset) {
-    if (!g.hist_mem || g.hist_cap <= 0 || rewind_offset <= 0 || rewind_offset >= g.hist_count) return nullptr;
+    if (g.hist_mems.empty() || g.hist_cap <= 0 || rewind_offset <= 0 || rewind_offset >= g.hist_count) return nullptr;
     int idx = (g.hist_head - 1 - rewind_offset + g.hist_cap * 2) % g.hist_cap;
     return &g.hist_imgs[size_t(idx)];
 }

@@ -104,6 +104,7 @@ struct TouchSnapshot {
     bool frame_ctrl = false;
     int frame_step = 1;
     int rewind_frames = 0;
+    int rewind_quality = 2;  // 0 = Compact (512x288), 1 = High (960x540), 2 = Native (1280x720)
     std::vector<TouchButton> buttons;
     std::vector<MotionMacro> motions;
     MacroSlot macro_slots[6]{};
@@ -161,8 +162,9 @@ uint64_t game_speed_gen();  // incremented on every speed change so sleeping pac
 
 // Frame pause, frame-by-frame forward, and visual frame-history rewind controls.
 bool frame_controls_enabled();
-int frame_step_count();    // frames stepped per F+ / F- press (NX_FRAME_STEP, 1..120, default 1)
+int frame_step_count();      // frames stepped per F+ / F- press (NX_FRAME_STEP, 1..120, default 1)
 int rewind_buffer_frames();  // 0 = off, else ring capacity (e.g. 90, 180, 300, 600)
+int rewind_buffer_quality(); // 0 = Compact (512x288), 1 = High (960x540), 2 = Native (1280x720)
 bool rewind_buffer_enabled();
 bool frame_paused();       // true while user-paused OR in-game menu/editor is open
 bool user_frame_paused();
