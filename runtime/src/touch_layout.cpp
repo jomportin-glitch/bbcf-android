@@ -24,6 +24,7 @@ namespace {
 struct Named {
     const char* name;  // for NX_TOUCH_LAYOUT
     TouchButton b;
+    bool default_visible = true;
 };
 
 // x, y: 0..1 across the landscape screen; r: a fraction of the screen height.
@@ -75,6 +76,25 @@ const Named kP4AU[] = {
     {"RIGHT", {0.185f, 0.40f, 0.048f, kRight, touch_label(kGlyphRight), TouchKind::kDpad}},
 };
 
+const Named kBBTAG[] = {
+    {"A", {0.950f, 0.80f, 0.070f, kA, touch_label(kGlyphA)}},
+    {"B", {0.855f, 0.80f, 0.070f, kB, touch_label(kGlyphB)}},
+    {"X", {0.925f, 0.58f, 0.070f, kX, touch_label(kGlyphX)}},
+    {"Y", {0.830f, 0.58f, 0.070f, kY, touch_label(kGlyphY)}},
+    {"R", {0.735f, 0.58f, 0.060f, kR, touch_label(kGlyphR)}},
+    {"ZR", {0.760f, 0.80f, 0.060f, kZR, touch_label(kGlyphZ, kGlyphR)}},
+    {"L", {0.055f, 0.08f, 0.052f, kL, touch_label(kGlyphL)}},
+    {"ZL", {0.055f, 0.24f, 0.052f, kZL, touch_label(kGlyphZ, kGlyphL)}},
+    {"MINUS", {0.440f, 0.07f, 0.045f, kMinus, touch_label(kGlyphMinus)}},
+    {"PLUS", {0.560f, 0.07f, 0.045f, kPlus, touch_label(kGlyphPlus)}},
+    {"UP", {0.135f, 0.31f, 0.048f, kUp, touch_label(kGlyphUp), TouchKind::kDpad}},
+    {"DOWN", {0.135f, 0.49f, 0.048f, kDown, touch_label(kGlyphDown), TouchKind::kDpad}},
+    {"LEFT", {0.085f, 0.40f, 0.048f, kLeft, touch_label(kGlyphLeft), TouchKind::kDpad}},
+    {"RIGHT", {0.185f, 0.40f, 0.048f, kRight, touch_label(kGlyphRight), TouchKind::kDpad}},
+    {"L3", {0.290f, 0.84f, 0.048f, kStickL, touch_label(kGlyphL, kGlyph3)}, false},
+    {"R3", {0.630f, 0.84f, 0.048f, kStickR, touch_label(kGlyphR, kGlyph3)}, false},
+};
+
 struct Layout {
     const char* game;
     const Named* buttons;
@@ -90,7 +110,7 @@ const Layout kLayouts[] = {
     {"p5r", kP5R, std::size(kP5R), true, false, 0, 0.15f, 0.76f},
     {"p4au", kP4AU, std::size(kP4AU), false, true, 0, 0.15f, 0.76f},
     {"bbcf", kP4AU, std::size(kP4AU), false, true, 0, 0.15f, 0.76f},
-    {"bbtag", kP4AU, std::size(kP4AU), false, true, 0, 0.15f, 0.76f},
+    {"bbtag", kBBTAG, std::size(kBBTAG), false, true, 0, 0.15f, 0.76f},
 };
 
 const Layout* layout() {
@@ -160,6 +180,10 @@ uint64_t parse_button_token(const std::string& tok) {
     if (tok == "L3" || tok == "STICKL" || tok == "THUMBL") return kStickL;
     if (tok == "R3" || tok == "STICKR" || tok == "THUMBR") return kStickR;
     if (tok == "MODE" || tok == "GUIDE" || tok == "HOME") return kPadMode;
+    if (tok == "B13" || tok == "BUTTON_13") return kPadB13;
+    if (tok == "B14" || tok == "BUTTON_14") return kPadB14;
+    if (tok == "B15" || tok == "BUTTON_15") return kPadB15;
+    if (tok == "B16" || tok == "BUTTON_16") return kPadB16;
     return 0;
 }
 
@@ -315,8 +339,16 @@ std::shared_ptr<const TouchSnapshot> build_snapshot() {
     c.stick_visible = true;
     layout_entry("STICK", c.stick_x, c.stick_y, c.stick_r, c.stick_visible);
 
+    c.rstick_x = 0.635f;
+    c.rstick_y = 0.76f;
+    c.rstick_r = 0.095f;
+    if (c.mirrored) c.rstick_x = 1.0f - c.rstick_x;
+    c.rstick_visible = false;
+    layout_entry("RSTICK", c.rstick_x, c.rstick_y, c.rstick_r, c.rstick_visible);
+
     // Fighting games default to Floating 8-Way Anti-Drift (mode 1) + D-pad output; other games keep Classic Analog (2).
     c.stick_mode = std::clamp(env_int("NX_TOUCH_STICK_MODE", fighting ? 1 : 2), 0, 2);
+    c.rstick_mode = std::clamp(env_int("NX_TOUCH_RSTICK_MODE", 1), 0, 2);
     c.stick_dpad = env_int("NX_TOUCH_STICK_DPAD", fighting ? 1 : 0) != 0;
 
     // Diagonal zone: 1 = Easy Diagonals (54°), 0 = Balanced (45°), 2 = Strict Cardinals (36°).
@@ -343,7 +375,7 @@ std::shared_ptr<const TouchSnapshot> build_snapshot() {
     if (l) {
         for (size_t k = 0; k < l->count; k++) {
             TouchButton b = l->buttons[k].b;
-            bool vis = true;
+            bool vis = l->buttons[k].default_visible;
             layout_entry(l->buttons[k].name, b.x, b.y, b.r, vis);
             if (!vis) continue;
             if (bbtag_labels) {
@@ -434,14 +466,34 @@ std::shared_ptr<const TouchSnapshot> build_snapshot() {
             size_t colon = item.find(':');
             if (colon == std::string::npos) continue;
             GamepadAction act = parse_gamepad_action(upper_trim(item.substr(0, colon)));
-            uint64_t mask = parse_button_combo(item.substr(colon + 1));
-            if (act == GamepadAction::kNone || !mask) continue;
+            if (act == GamepadAction::kNone) continue;
+            std::string expr = item.substr(colon + 1);
+            uint64_t mask = 0;
+            int32_t extra_key = 0;
+            size_t p = 0;
+            while (p < expr.size()) {
+                size_t plus = expr.find('+', p);
+                if (plus == std::string::npos) plus = expr.size();
+                std::string tok = upper_trim(expr.substr(p, plus - p));
+                p = plus + 1;
+                if (tok.rfind("KEY_", 0) == 0 && tok.size() > 4) {
+                    int kc = std::atoi(tok.c_str() + 4);
+                    if (kc > 0) extra_key = kc;
+                } else {
+                    mask |= parse_button_token(tok);
+                }
+            }
+            if (!mask && extra_key <= 0) continue;
             if (mask & kPadMode) c.pad_mode_bound = true;
-            c.gamepad_binds.push_back({mask, act});
+            c.gamepad_binds.push_back({mask, extra_key, act});
         }
         // Multi-button combos (e.g. L3+R3) match before single-button binds (e.g. L3) so combos don't misfire singles.
         std::stable_sort(c.gamepad_binds.begin(), c.gamepad_binds.end(),
-                         [](const GamepadBind& a, const GamepadBind& b) { return popcount64(a.mask) > popcount64(b.mask); });
+                         [](const GamepadBind& a, const GamepadBind& b) {
+                             int ca = popcount64(a.mask) + (a.extra_key > 0 ? 1 : 0);
+                             int cb = popcount64(b.mask) + (b.extra_key > 0 ? 1 : 0);
+                             return ca > cb;
+                         });
     }
 
     refresh_live_settings_locked();

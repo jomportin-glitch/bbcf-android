@@ -696,7 +696,7 @@ void reload_config_from_disk(bool reset_speed) {
     for (const char* k : {"NX_STRETCH", "NX_SHOW_FPS", "NX_FRAMESKIP", "NX_GAMEPAD_LAYOUT", "NX_GAMEPAD_BINDS",
                           "NX_TOUCH_SHOW", "NX_TOUCH_HIDE", "NX_TOUCH_SIZE", "NX_TOUCH_OPACITY",
                           "NX_TOUCH_MIRROR", "NX_TOUCH_LAYOUT", "NX_TOUCH_MACROS", "NX_TOUCH_LABELS",
-                          "NX_TOUCH_STICK_MODE", "NX_TOUCH_STICK_DPAD", "NX_TOUCH_DIAG",
+                          "NX_TOUCH_STICK_MODE", "NX_TOUCH_RSTICK_MODE", "NX_TOUCH_STICK_DPAD", "NX_TOUCH_DIAG",
                           "NX_SLOWMO_MODE", "NX_SLOWMO_SPEED", "NX_FRAME_CTRL", "NX_FRAME_STEP",
                           "NX_REWIND_BUFFER", "NX_REWIND_QUALITY"})
         unsetenv(k);

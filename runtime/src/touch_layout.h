@@ -58,8 +58,13 @@ struct MotionMacro {
     uint64_t hold_after = 0;  // directional bits kept held while finger remains on button (e.g. kRight for 66 dash)
 };
 
-// Virtual extra bit for physical controller Guide / Mode button (AKEYCODE_BUTTON_MODE) in gamepad hotkey bindings.
+// Virtual extra bits for physical controller buttons (Guide/Mode, B13..B16) in gamepad hotkey bindings.
 constexpr uint64_t kPadMode = 1ull << 32;
+constexpr uint64_t kPadB13 = 1ull << 33;
+constexpr uint64_t kPadB14 = 1ull << 34;
+constexpr uint64_t kPadB15 = 1ull << 35;
+constexpr uint64_t kPadB16 = 1ull << 36;
+constexpr uint64_t kPadVirtualMask = kPadMode | kPadB13 | kPadB14 | kPadB15 | kPadB16;
 
 enum class GamepadAction : uint8_t {
     kNone = 0,
@@ -77,7 +82,8 @@ enum class GamepadAction : uint8_t {
 };
 
 struct GamepadBind {
-    uint64_t mask = 0;  // physical button(s) bitmask (Switch k* bits or kPadMode)
+    uint64_t mask = 0;       // physical button(s) bitmask (Switch k* bits or kPadVirtualMask)
+    int32_t extra_key = 0;   // optional raw Android keycode (KEY_<num>) for extra paddles/buttons
     GamepadAction action = GamepadAction::kNone;
 };
 
@@ -96,7 +102,10 @@ struct TouchSnapshot {
     float opacity_scale = 1.0f;
     float stick_x = 0.15f, stick_y = 0.76f, stick_r = 0.12f;
     bool stick_visible = true;
+    float rstick_x = 0.635f, rstick_y = 0.76f, rstick_r = 0.095f;
+    bool rstick_visible = false;
     int stick_mode = 2;
+    int rstick_mode = 1;  // 0 = Fixed, 1 = Floating (anti-drift), 2 = Classic floating analog
     bool stick_dpad = false;
     float diag_sin = 0.3827f;
     int slowmo_mode = 0;
@@ -110,6 +119,14 @@ struct TouchSnapshot {
     MacroSlot macro_slots[6]{};
     std::vector<GamepadBind> gamepad_binds;
     bool pad_mode_bound = false;
+
+    bool has_extra_key(int32_t kc) const {
+        if (kc <= 0) return false;
+        for (const auto& b : gamepad_binds) {
+            if (b.extra_key == kc) return true;
+        }
+        return false;
+    }
 };
 
 // Re-reads NX_TOUCH_*, NX_SLOWMO_*, NX_FRAME_CTRL, and live display/gamepad settings from environment.

@@ -59,10 +59,15 @@ std::mutex g_in;
 PadState g_pads[2];        // physical controller slots (P1, P2) keyed by Android InputDevice id
 PadState g_kbd_buttons;    // non-gamepad keyboard / system buttons (routed to P1)
 int32_t g_pad_dev[2] = {-1, -1};
-uint64_t g_pad0_raw = 0;         // raw physical P1 buttons including kPadMode for hotkey/macro matching
-uint32_t g_pad_bind_active = 0;  // bitmask of active TouchSnapshot::gamepad_binds entries
-uint64_t g_pad_suppressed = 0;   // P1 bits consumed by active hotkey/macro bindings
-uint64_t g_pad_macro_btns = 0;   // held BTN macro outputs triggered by physical gamepad bindings
+uint64_t g_pad_key_btns[2] = {0, 0};   // digital KeyEvent bits for P1/P2
+uint64_t g_pad_axis_btns[2] = {0, 0};  // analog MotionEvent bits (hat + triggers) for P1/P2
+uint64_t g_pad0_key_raw = 0;           // raw physical P1 digital bits including kPadVirtualMask
+uint64_t g_pad0_raw = 0;               // raw physical P1 buttons (digital | analog) including kPadVirtualMask
+int32_t g_pad_extra_keys[8] = {};      // currently held bound raw Android keycodes (KEY_<num>)
+size_t g_pad_extra_count = 0;
+uint32_t g_pad_bind_active = 0;        // bitmask of active TouchSnapshot::gamepad_binds entries
+uint64_t g_pad_suppressed = 0;         // P1 bits consumed by active hotkey/macro bindings
+uint64_t g_pad_macro_btns = 0;         // held BTN macro outputs triggered by physical gamepad bindings
 JavaVM* g_vm = nullptr;
 jclass g_input_dev_cls = nullptr;
 jmethodID g_get_dev_mid = nullptr;
@@ -118,12 +123,18 @@ int slot_for_device(int32_t dev, bool can_claim) {
     if (g_pad_dev[0] < 0 || !device_connected(g_pad_dev[0])) {
         g_pad_dev[0] = dev;
         g_pads[0] = PadState{};
+        g_pad_key_btns[0] = 0;
+        g_pad_axis_btns[0] = 0;
+        g_pad0_key_raw = 0;
+        g_pad0_raw = 0;
         log("hid: android pad 1 claimed device %d", dev);
         return 0;
     }
     if (g_pad_dev[1] < 0 || !device_connected(g_pad_dev[1])) {
         g_pad_dev[1] = dev;
         g_pads[1] = PadState{};
+        g_pad_key_btns[1] = 0;
+        g_pad_axis_btns[1] = 0;
         log("hid: android pad 2 claimed device %d (pad 1 is %d)", dev, g_pad_dev[0]);
         return 1;
     }
@@ -205,6 +216,28 @@ void trigger_slowmo_down(const TouchSnapshot& snap) {
     }
 }
 
+bool extra_key_held(int32_t kc) {
+    for (size_t i = 0; i < g_pad_extra_count; i++) {
+        if (g_pad_extra_keys[i] == kc) return true;
+    }
+    return false;
+}
+
+void set_extra_key(int32_t kc, bool down) {
+    if (down) {
+        if (!extra_key_held(kc) && g_pad_extra_count < std::size(g_pad_extra_keys)) {
+            g_pad_extra_keys[g_pad_extra_count++] = kc;
+        }
+    } else {
+        for (size_t i = 0; i < g_pad_extra_count; i++) {
+            if (g_pad_extra_keys[i] == kc) {
+                g_pad_extra_keys[i] = g_pad_extra_keys[--g_pad_extra_count];
+                break;
+            }
+        }
+    }
+}
+
 void update_gamepad_binds(const TouchSnapshot& snap, uint64_t cur_frame) {
     if (snap.gamepad_binds.empty()) {
         g_pad_bind_active = 0;
@@ -214,16 +247,30 @@ void update_gamepad_binds(const TouchSnapshot& snap, uint64_t cur_frame) {
     }
     uint32_t next_active = 0;
     uint64_t consumed = 0;
+    int32_t consumed_extra[8] = {};
+    size_t consumed_extra_n = 0;
     uint64_t macro_btns = 0;
     bool open_menu = false;
+    auto extra_is_consumed = [&](int32_t kc) {
+        for (size_t k = 0; k < consumed_extra_n; k++) {
+            if (consumed_extra[k] == kc) return true;
+        }
+        return false;
+    };
     const size_t n = std::min<size_t>(snap.gamepad_binds.size(), 32);
     for (size_t i = 0; i < n; i++) {
         const GamepadBind& b = snap.gamepad_binds[i];
-        const bool now_on = b.mask != 0 && (g_pad0_raw & b.mask) == b.mask && (consumed & b.mask) == 0;
+        const bool has_cond = b.mask != 0 || b.extra_key > 0;
+        const bool mask_ok = (b.mask == 0) || ((g_pad0_raw & b.mask) == b.mask && (consumed & b.mask) == 0);
+        const bool extra_ok = (b.extra_key <= 0) || (extra_key_held(b.extra_key) && !extra_is_consumed(b.extra_key));
+        const bool now_on = has_cond && mask_ok && extra_ok;
         const bool was_on = (g_pad_bind_active & (1u << i)) != 0;
         if (now_on) {
             next_active |= (1u << i);
             consumed |= b.mask;
+            if (b.extra_key > 0 && consumed_extra_n < std::size(consumed_extra)) {
+                consumed_extra[consumed_extra_n++] = b.extra_key;
+            }
         }
         if (now_on && !was_on) {
             switch (b.action) {
@@ -284,7 +331,12 @@ void update_gamepad_binds(const TouchSnapshot& snap, uint64_t cur_frame) {
     g_pad_suppressed = consumed;
     g_pad_macro_btns = macro_btns;
     if (open_menu) {
+        g_pad_key_btns[0] = 0;
+        g_pad_axis_btns[0] = 0;
+        g_pads[0].buttons = 0;
+        g_pad0_key_raw = 0;
         g_pad0_raw = 0;
+        g_pad_extra_count = 0;
         g_pad_bind_active = 0;
         g_pad_suppressed = 0;
         g_pad_macro_btns = 0;
@@ -379,6 +431,10 @@ uint64_t key_to_button(int32_t k, bool pad_mode_bound) {
         case AKEYCODE_BUTTON_11: return kStickL;
         case AKEYCODE_BUTTON_THUMBR:
         case AKEYCODE_BUTTON_12: return kStickR;
+        case AKEYCODE_BUTTON_13: return kPadB13;
+        case AKEYCODE_BUTTON_14: return kPadB14;
+        case AKEYCODE_BUTTON_15: return kPadB15;
+        case AKEYCODE_BUTTON_16: return kPadB16;
         case AKEYCODE_DPAD_LEFT: return kLeft;
         case AKEYCODE_DPAD_UP: return kUp;
         case AKEYCODE_DPAD_RIGHT: return kRight;
@@ -409,31 +465,53 @@ int32_t on_input(android_app* app, AInputEvent* e) {
     int32_t dev = AInputEvent_getDeviceId(e);
     if (type == AINPUT_EVENT_TYPE_KEY) {
         auto snap = touch_snapshot();
-        uint64_t b = key_to_button(AKeyEvent_getKeyCode(e), snap->pad_mode_bound);
-        if (!b) return 0;
-        int32_t action = AKeyEvent_getAction(e);
+        const int32_t kc = AKeyEvent_getKeyCode(e);
+        const int32_t action = AKeyEvent_getAction(e);
+        uint64_t b = key_to_button(kc, snap->pad_mode_bound);
+        const bool is_extra = snap->has_extra_key(kc);
+        if (!b && !is_extra) return 0;
+        if (is_extra) {
+            if (action == AKEY_EVENT_ACTION_DOWN) set_extra_key(kc, true);
+            else if (action == AKEY_EVENT_ACTION_UP) set_extra_key(kc, false);
+        }
         const bool is_pad_src =
             (src & (AINPUT_SOURCE_GAMEPAD | AINPUT_SOURCE_JOYSTICK | AINPUT_SOURCE_DPAD)) != 0;
+        if (!b) {
+            g_gamepad = true;
+            update_gamepad_binds(*snap, nx::g_frame.load(std::memory_order_relaxed));
+            return 1;
+        }
         if (!is_pad_src) {
-            if (b != kPadMode) {
+            if ((b & kPadVirtualMask) == 0) {
                 if (action == AKEY_EVENT_ACTION_DOWN)
                     g_kbd_buttons.buttons |= b;
                 else if (action == AKEY_EVENT_ACTION_UP)
                     g_kbd_buttons.buttons &= ~b;
             }
+            if (is_extra) update_gamepad_binds(*snap, nx::g_frame.load(std::memory_order_relaxed));
             return 1;
         }
         int slot = slot_for_device(dev, action == AKEY_EVENT_ACTION_DOWN);
-        if (slot < 0) return 0;
+        if (slot < 0) {
+            if (is_extra) {
+                update_gamepad_binds(*snap, nx::g_frame.load(std::memory_order_relaxed));
+                return 1;
+            }
+            return 0;
+        }
         g_gamepad = true;
         if (action == AKEY_EVENT_ACTION_DOWN) {
-            if (b != kPadMode) g_pads[slot].buttons |= b;
-            if (slot == 0) g_pad0_raw |= b;
+            if ((b & kPadVirtualMask) == 0) g_pad_key_btns[slot] |= b;
+            if (slot == 0) g_pad0_key_raw |= b;
         } else if (action == AKEY_EVENT_ACTION_UP) {
-            if (b != kPadMode) g_pads[slot].buttons &= ~b;
-            if (slot == 0) g_pad0_raw &= ~b;
+            if ((b & kPadVirtualMask) == 0) g_pad_key_btns[slot] &= ~b;
+            if (slot == 0) g_pad0_key_raw &= ~b;
         }
+        g_pads[slot].buttons = g_pad_key_btns[slot] | g_pad_axis_btns[slot];
         if (slot == 0) {
+            g_pad0_raw = g_pad0_key_raw | g_pad_axis_btns[0];
+            update_gamepad_binds(*snap, nx::g_frame.load(std::memory_order_relaxed));
+        } else if (is_extra) {
             update_gamepad_binds(*snap, nx::g_frame.load(std::memory_order_relaxed));
         }
         return 1;
@@ -461,19 +539,24 @@ int32_t on_input(android_app* app, AInputEvent* e) {
         stick_axes(AMOTION_EVENT_AXIS_X, AMOTION_EVENT_AXIS_Y, lx, ly);
         stick_axes(AMOTION_EVENT_AXIS_Z, AMOTION_EVENT_AXIS_RZ, rx, ry);
         if (!rx && !ry) stick_axes(AMOTION_EVENT_AXIS_RX, AMOTION_EVENT_AXIS_RY, rx, ry);
+        const int existing_slot = (dev == g_pad_dev[0]) ? 0 : (dev == g_pad_dev[1]) ? 1 : -1;
+        const uint64_t prev_axis = existing_slot >= 0 ? g_pad_axis_btns[existing_slot] : 0;
+        auto hyst = [&](float val, uint64_t bit, float on_thr, float off_thr) {
+            return (prev_axis & bit) ? (val > off_thr) : (val > on_thr);
+        };
         float hx = AMotionEvent_getAxisValue(e, AMOTION_EVENT_AXIS_HAT_X, 0);
         float hy = AMotionEvent_getAxisValue(e, AMOTION_EVENT_AXIS_HAT_Y, 0);
+        float lt = std::max(AMotionEvent_getAxisValue(e, AMOTION_EVENT_AXIS_LTRIGGER, 0),
+                            AMotionEvent_getAxisValue(e, AMOTION_EVENT_AXIS_BRAKE, 0));
+        float rt = std::max(AMotionEvent_getAxisValue(e, AMOTION_EVENT_AXIS_RTRIGGER, 0),
+                            AMotionEvent_getAxisValue(e, AMOTION_EVENT_AXIS_GAS, 0));
         uint64_t motion_btns = 0;
-        if (hx < -0.5f) motion_btns |= kLeft;
-        if (hx > 0.5f) motion_btns |= kRight;
-        if (hy < -0.5f) motion_btns |= kUp;
-        if (hy > 0.5f) motion_btns |= kDown;
-        if (AMotionEvent_getAxisValue(e, AMOTION_EVENT_AXIS_LTRIGGER, 0) > 0.4f ||
-            AMotionEvent_getAxisValue(e, AMOTION_EVENT_AXIS_BRAKE, 0) > 0.4f)
-            motion_btns |= kZL;
-        if (AMotionEvent_getAxisValue(e, AMOTION_EVENT_AXIS_RTRIGGER, 0) > 0.4f ||
-            AMotionEvent_getAxisValue(e, AMOTION_EVENT_AXIS_GAS, 0) > 0.4f)
-            motion_btns |= kZR;
+        if (hyst(-hx, kLeft, 0.50f, 0.25f)) motion_btns |= kLeft;
+        if (hyst(hx, kRight, 0.50f, 0.25f)) motion_btns |= kRight;
+        if (hyst(-hy, kUp, 0.50f, 0.25f)) motion_btns |= kUp;
+        if (hyst(hy, kDown, 0.50f, 0.25f)) motion_btns |= kDown;
+        if (hyst(lt, kZL, 0.50f, 0.25f)) motion_btns |= kZL;
+        if (hyst(rt, kZR, 0.50f, 0.25f)) motion_btns |= kZR;
         const bool active = (lx || ly || rx || ry || motion_btns != 0);
         int slot = slot_for_device(dev, active);
         if (slot < 0) return 0;
@@ -483,10 +566,10 @@ int32_t on_input(android_app* app, AInputEvent* e) {
         dst.ly = ly;
         dst.rx = rx;
         dst.ry = ry;
-        constexpr uint64_t kAxisMask = kLeft | kRight | kUp | kDown | kZL | kZR;
-        dst.buttons = (dst.buttons & ~kAxisMask) | motion_btns;
+        g_pad_axis_btns[slot] = motion_btns;
+        dst.buttons = g_pad_key_btns[slot] | g_pad_axis_btns[slot];
         if (slot == 0) {
-            g_pad0_raw = (g_pad0_raw & ~kAxisMask) | motion_btns;
+            g_pad0_raw = g_pad0_key_raw | g_pad_axis_btns[0];
             auto snap = touch_snapshot();
             update_gamepad_binds(*snap, nx::g_frame.load(std::memory_order_relaxed));
         }
@@ -563,8 +646,15 @@ int32_t on_input(android_app* app, AInputEvent* e) {
                 // Touch landed inside the unified D-pad zone (e.g. center or diagonal gap between arrows).
                 uint64_t dir = dir8_from_vec((nx_ - dcx) * aspect, ny - dcy, dpad_r * 0.16f, snap->diag_sin);
                 g_touches.push_back({pid, x, y, x, y, TouchRole::kDpad, dir, -1, now, cur_frame, false, x, y});
+            } else if (snap->rstick_visible &&
+                       std::hypot((nx_ - snap->rstick_x) * aspect, ny - snap->rstick_y) <= snap->rstick_r * 1.45f) {
+                // Dedicated customizable Right Stick zone: anchored at ring center when Fixed (0), else floating at thumb.
+                const float rx0 = (snap->rstick_mode == 0) ? (snap->rstick_x * g_w) : x;
+                const float ry0 = (snap->rstick_mode == 0) ? (snap->rstick_y * g_h) : y;
+                g_touches.push_back({pid, rx0, ry0, x, y, TouchRole::kRightStick, 0, -1, now, cur_frame, false, x, y});
             } else {
                 const bool on_stick_side = touch_stick_side(*snap, nx_);
+                const bool on_rstick_side = snap->rstick_x < 0.5f ? (nx_ < 0.5f) : (nx_ >= 0.5f);
                 if (on_stick_side && snap->stick_visible) {
                     float sx = snap->stick_x, sy = snap->stick_y, sr = snap->stick_r;
                     if (snap->stick_mode == 0) {
@@ -576,6 +666,9 @@ int32_t on_input(android_app* app, AInputEvent* e) {
                     } else {
                         g_touches.push_back({pid, x, y, x, y, TouchRole::kLeftStick, 0, -1, now, cur_frame, false, x, y});
                     }
+                } else if (snap->rstick_visible && snap->rstick_mode != 0 && on_rstick_side) {
+                    // Floating Right Stick: touching empty space on the right stick's half spawns the stick under the thumb.
+                    g_touches.push_back({pid, x, y, x, y, TouchRole::kRightStick, 0, -1, now, cur_frame, false, x, y});
                 } else if (!on_stick_side && touch_right_stick()) {
                     g_touches.push_back({pid, x, y, x, y, TouchRole::kRightStick, 0, -1, now, cur_frame, false, x, y});
                 }
@@ -652,6 +745,17 @@ int32_t on_input(android_app* app, AInputEvent* e) {
                         t.x0 += dx * pull;
                         t.y0 += dy * pull;
                     }
+                } else if (t.role == TouchRole::kRightStick && snap->rstick_visible && snap->rstick_mode == 1) {
+                    // Floating Right Stick anti-drift: pull origin behind the thumb for responsive reversals.
+                    float rstick_px = std::max(1.0f, g_h * snap->rstick_r);
+                    float dx = t.x - t.x0, dy = t.y - t.y0;
+                    float dist = std::hypot(dx, dy);
+                    float max_drag = rstick_px * 1.35f;
+                    if (dist > max_drag) {
+                        float pull = (dist - max_drag) / dist;
+                        t.x0 += dx * pull;
+                        t.y0 += dy * pull;
+                    }
                 } else if (t.role == TouchRole::kButton) {
                     float nx_ = t.x / g_w, ny = t.y / g_h;
                     int hit_idx = touch_hit_index(*snap, nx_, ny, aspect);
@@ -692,7 +796,14 @@ void clear_touch_state() {
     g_latched.clear();
     g_active_motion = {};
     end_frame_hold();
+    g_pad_key_btns[0] = 0;
+    g_pad_key_btns[1] = 0;
+    g_pad_axis_btns[0] = 0;
+    g_pad_axis_btns[1] = 0;
+    g_pads[0].buttons = 0;
+    g_pad0_key_raw = 0;
     g_pad0_raw = 0;
+    g_pad_extra_count = 0;
     g_pad_bind_active = 0;
     g_pad_suppressed = 0;
     g_pad_macro_btns = 0;
@@ -750,8 +861,9 @@ void read_pad(PadState& p) {
             // A drawn layout's stick pushed nearly all the way may hold a button too (Wonder: Y, dash).
             if (drawn && std::abs(dx) > 0.85f) p.buttons |= touch_stick_full_button();
         } else if (t.role == TouchRole::kRightStick) {
-            float sx = dx * camera_sens();
-            float sy = -dy * camera_sens();
+            float r_px = std::max(1.f, g_h * (snap->rstick_visible ? snap->rstick_r : snap->stick_r));
+            float sx = ((t.x - t.x0) / r_px) * camera_sens();
+            float sy = (-(t.y - t.y0) / r_px) * camera_sens();
             p.rx = int32_t(std::clamp(sx, -1.f, 1.f) * kStickMax);
             p.ry = int32_t(std::clamp(sy, -1.f, 1.f) * kStickMax);
         } else if (t.role == TouchRole::kButton || t.role == TouchRole::kDpad) {
@@ -909,7 +1021,12 @@ size_t touch_overlay(OverlayShape* out, size_t max) {
     } else if (snap->stick_visible && k < max) {  // where the stick goes
         out[k++] = {sx, sy, sr, std::min(1.0f, 0.08f * shade)};
     }
-    if (camera) draw_stick(*camera, kStickRing);
+    if (camera) {
+        draw_stick(*camera, snap->rstick_visible ? snap->rstick_r : kStickRing);
+    } else if (snap->rstick_visible && k < max) {
+        out[k++] = {snap->rstick_x, snap->rstick_y, snap->rstick_r, std::min(1.0f, 0.08f * shade),
+                    touch_label(kGlyphR, kGlyphS)};
+    }
     return k;
 }
 

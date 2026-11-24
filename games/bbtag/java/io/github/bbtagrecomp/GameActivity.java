@@ -675,10 +675,15 @@ public class GameActivity extends NativeActivity {
                 new String[] {"BBTAG", "Switch"},
                 new String[] {"BBTAG", "Switch"}, "0", true);
         addLiveCycleRow(body, "NX_TOUCH_STICK_MODE",
-                t("Stick táctil", "Touch stick mode"),
+                t("Stick izquierdo", "Left stick mode"),
                 new String[] {"1", "0", "2"},
                 new String[] {"Flotante 8-dir", "Fijo 8-dir", "Analógico"},
                 new String[] {"Floating 8-Way", "Fixed 8-Way", "Classic"}, "1", true);
+        addLiveCycleRow(body, "NX_TOUCH_RSTICK_MODE",
+                t("Stick derecho", "Right stick mode"),
+                new String[] {"1", "0", "2"},
+                new String[] {"Flotante", "Fijo", "Clásico"},
+                new String[] {"Floating", "Fixed", "Classic"}, "1", true);
         addLiveCycleRow(body, "NX_TOUCH_DIAG",
                 t("Sensibilidad diagonal", "Diagonal sensitivity"),
                 new String[] {"1", "0", "2"},

@@ -989,10 +989,14 @@ public class Launcher extends Activity {
                 new String[] {"0", "1"},
                 new String[] {"BBTAG (A B C D P)", "Switch (Y X A B R)"},
                 new String[] {"BBTAG (A B C D P)", "Switch (Y X A B R)"}, 0));
-        options.add(new Option("NX_TOUCH_STICK_MODE", "Modo del stick táctil", "Touch stick mode",
+        options.add(new Option("NX_TOUCH_STICK_MODE", "Modo del stick izquierdo", "Left stick mode",
                 new String[] {"1", "0", "2"},
                 new String[] {"Flotante 8-dir (Lucha)", "Fijo 8-dir (Arcade)", "Analógico clásico"},
                 new String[] {"Floating 8-Way (Fighting)", "Fixed 8-Way (Arcade)", "Classic Analog"}, 0));
+        options.add(new Option("NX_TOUCH_RSTICK_MODE", "Modo del stick derecho", "Right stick mode",
+                new String[] {"1", "0", "2"},
+                new String[] {"Flotante (Antideriva)", "Fijo", "Flotante clásico"},
+                new String[] {"Floating (Anti-Drift)", "Fixed", "Classic Floating"}, 0));
         options.add(new Option("NX_TOUCH_DIAG", "Sensibilidad diagonal (236/214)", "Diagonal sensitivity (236/214)",
                 new String[] {"1", "0", "2"},
                 new String[] {"Fácil (54°)", "Equilibrada (45°)", "Estricta (36°)"},

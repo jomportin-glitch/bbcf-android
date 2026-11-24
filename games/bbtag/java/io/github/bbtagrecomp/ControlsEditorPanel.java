@@ -33,24 +33,31 @@ import java.util.Map;
  * directly over the running game inside GameActivity.
  */
 public class ControlsEditorPanel extends FrameLayout {
-    // Standard indices 0..14 match runtime/src/touch_layout.cpp; 15 = SLOW; 16..17 = FREW/FSTEP; 18..23 = M1..M6.
+    // Standard indices 0..17 match runtime/src/touch_layout.cpp (including L3/R3/STICK/RSTICK);
+    // 18 = SLOW; 19..20 = FREW/FSTEP; 21..26 = M1..M6.
     static final String[] NAMES = {
             "A", "B", "X", "Y", "R", "ZR", "L", "ZL", "MINUS", "PLUS",
-            "UP", "DOWN", "LEFT", "RIGHT", "STICK",
+            "UP", "DOWN", "LEFT", "RIGHT",
+            "L3", "R3",
+            "STICK", "RSTICK",
             "SLOW",
             "FREW", "FSTEP",
             "M1", "M2", "M3", "M4", "M5", "M6"
     };
     static final String[] LABELS_SWITCH = {
             "A", "B", "X", "Y", "R", "ZR", "L", "ZL", "-", "+",
-            "▲", "▼", "◀", "▶", "Stick",
+            "▲", "▼", "◀", "▶",
+            "L3", "R3",
+            "L-Stick", "R-Stick",
             "SL",
             "F-", "F+",
             "M1", "M2", "M3", "M4", "M5", "M6"
     };
     static final String[] LABELS_BBTAG = {
             "C", "D", "B", "A", "P", "ZR", "L", "ZL", "-", "+",
-            "▲", "▼", "◀", "▶", "Stick",
+            "▲", "▼", "◀", "▶",
+            "L3", "R3",
+            "L-Stick", "R-Stick",
             "SL",
             "F-", "F+",
             "M1", "M2", "M3", "M4", "M5", "M6"
@@ -60,7 +67,8 @@ public class ControlsEditorPanel extends FrameLayout {
             {0.735f, 0.58f, 0.060f}, {0.760f, 0.80f, 0.060f}, {0.055f, 0.08f, 0.052f}, {0.055f, 0.24f, 0.052f},
             {0.440f, 0.07f, 0.045f}, {0.560f, 0.07f, 0.045f},
             {0.135f, 0.31f, 0.048f}, {0.135f, 0.49f, 0.048f}, {0.085f, 0.40f, 0.048f}, {0.185f, 0.40f, 0.048f},
-            {0.150f, 0.76f, 0.120f},
+            {0.290f, 0.84f, 0.048f}, {0.630f, 0.84f, 0.048f},
+            {0.150f, 0.76f, 0.120f}, {0.635f, 0.76f, 0.095f},
             {0.500f, 0.175f, 0.048f},
             {0.355f, 0.175f, 0.044f}, {0.645f, 0.175f, 0.044f},
             {0.735f, 0.37f, 0.056f}, {0.835f, 0.37f, 0.056f}, {0.930f, 0.37f, 0.056f},
@@ -68,17 +76,20 @@ public class ControlsEditorPanel extends FrameLayout {
     };
     static final int[] GROUP = {
             0, 0, 0, 0, 0, 0, 3, 4, 5, 6,
-            7, 7, 7, 7, 8,
+            7, 7, 7, 7,
+            18, 19,
+            8, 20,
             9,
             10, 11,
             12, 13, 14, 15, 16, 17
     };
     static final int DPAD_FIRST = 10, DPAD_LAST = 13;
-    static final int STICK = 14;
-    static final int SLOW = 15;
-    static final int FRAME_FIRST = 16, FRAME_LAST = 17;
-    static final int FREW = 16, FSTEP = 17;
-    static final int MACRO_FIRST = 18;
+    static final int L3 = 14, R3 = 15;
+    static final int STICK = 16, RSTICK = 17;
+    static final int SLOW = 18;
+    static final int FRAME_FIRST = 19, FRAME_LAST = 20;
+    static final int FREW = 19, FSTEP = 20;
+    static final int MACRO_FIRST = 21;
     static final int MACRO_COUNT = 6;
 
     static final class MacroDef {
@@ -144,6 +155,7 @@ public class ControlsEditorPanel extends FrameLayout {
     boolean frameCtrlEnabled = false;
     int frameStepCount = 1;
     int stickMode = 1;
+    int rstickMode = 1;
     int selected = -1;
 
     final EditorView view;
@@ -192,6 +204,11 @@ public class ControlsEditorPanel extends FrameLayout {
                 stickMode = Math.max(0, Math.min(2, Integer.parseInt(config.get("NX_TOUCH_STICK_MODE"))));
         } catch (Exception ignored) {
         }
+        try {
+            if (config.containsKey("NX_TOUCH_RSTICK_MODE"))
+                rstickMode = Math.max(0, Math.min(2, Integer.parseInt(config.get("NX_TOUCH_RSTICK_MODE"))));
+        } catch (Exception ignored) {
+        }
 
         resetDefaults("1".equals(config.get("NX_TOUCH_MIRROR")));
         parseMacros(config.get("NX_TOUCH_MACROS"));
@@ -227,7 +244,7 @@ public class ControlsEditorPanel extends FrameLayout {
         Button slowBtn = toolBtn(t("Cám. Lenta", "Slow-Mo"), Color.rgb(22, 138, 102));
         frameBtn = toolBtn(frameCtrlEnabled ? t("Cuadros: Sí", "Frame: On") : t("Cuadros: No", "Frame: Off"),
                 frameCtrlEnabled ? Color.rgb(196, 124, 24) : Color.rgb(58, 72, 96));
-        Button buttonsBtn = toolBtn(t("Botones", "Buttons"), Color.rgb(58, 72, 96));
+        Button buttonsBtn = toolBtn(t("+ Botones", "+ Buttons"), Color.rgb(44, 108, 146));
         Button dockBtn = toolBtn("⇅", Color.rgb(58, 72, 96));
         Button saveBtn = toolBtn(t("Guardar", "Save"), Color.rgb(32, 136, 230));
         Button cancelBtn = toolBtn(t("Cancelar", "Cancel"), Color.rgb(110, 48, 56));
@@ -331,6 +348,8 @@ public class ControlsEditorPanel extends FrameLayout {
             public void onClick(View v) {
                 if (selected == SLOW) showSlowMoDialog();
                 else if (selected == FREW || selected == FSTEP) showFrameStepPicker();
+                else if (selected == STICK) showStickModeDialog(false);
+                else if (selected == RSTICK) showStickModeDialog(true);
                 else if (selected >= MACRO_FIRST) showMacroConfigDialog(selected - MACRO_FIRST);
             }
         });
@@ -407,7 +426,7 @@ public class ControlsEditorPanel extends FrameLayout {
     void resetDefaults(boolean mirrored) {
         for (int i = 0; i < NAMES.length; i++) {
             pos[i] = DEFAULTS[i].clone();
-            vis[i] = (i < SLOW);
+            vis[i] = (i < L3) || (i == STICK);
         }
         vis[SLOW] = slowmoMode > 0;
         for (int k = FRAME_FIRST; k <= FRAME_LAST; k++) vis[k] = frameCtrlEnabled;
@@ -415,7 +434,10 @@ public class ControlsEditorPanel extends FrameLayout {
             macros[m].active = false;
             vis[MACRO_FIRST + m] = false;
         }
-        if (mirrored) pos[STICK][0] = 1f - pos[STICK][0];
+        if (mirrored) {
+            pos[STICK][0] = 1f - pos[STICK][0];
+            pos[RSTICK][0] = 1f - pos[RSTICK][0];
+        }
     }
 
     void applyPreset(int presetIdx) {
@@ -474,6 +496,31 @@ public class ControlsEditorPanel extends FrameLayout {
             setMacro(0, "AD", "BTN", "Y+B", 0.735f, 0.37f, 0.056f);
             setMacro(1, "BC", "BTN", "X+A", 0.835f, 0.37f, 0.056f);
             setMacro(2, "AB", "BTN", "Y+X", 0.930f, 0.37f, 0.056f);
+        } else if (presetIdx == 4) {
+            // Full Nintendo Switch Controller: all 16 buttons + Left & Right Sticks cleanly placed.
+            stickMode = 1;
+            vis[L3] = true;
+            vis[R3] = true;
+            vis[STICK] = true;
+            vis[RSTICK] = true;
+            pos[0] = new float[] {0.945f, 0.64f, 0.064f};  // A
+            pos[1] = new float[] {0.880f, 0.78f, 0.064f};  // B
+            pos[2] = new float[] {0.880f, 0.50f, 0.064f};  // X
+            pos[3] = new float[] {0.815f, 0.64f, 0.064f};  // Y
+            pos[4] = new float[] {0.945f, 0.08f, 0.052f};  // R
+            pos[5] = new float[] {0.945f, 0.24f, 0.052f};  // ZR
+            pos[6] = new float[] {0.055f, 0.08f, 0.052f};  // L
+            pos[7] = new float[] {0.055f, 0.24f, 0.052f};  // ZL
+            pos[8] = new float[] {0.435f, 0.07f, 0.045f};  // MINUS
+            pos[9] = new float[] {0.565f, 0.07f, 0.045f};  // PLUS
+            pos[10] = new float[] {0.135f, 0.31f, 0.046f}; // UP
+            pos[11] = new float[] {0.135f, 0.49f, 0.046f}; // DOWN
+            pos[12] = new float[] {0.085f, 0.40f, 0.046f}; // LEFT
+            pos[13] = new float[] {0.185f, 0.40f, 0.046f}; // RIGHT
+            pos[L3] = new float[] {0.285f, 0.84f, 0.046f};
+            pos[R3] = new float[] {0.565f, 0.84f, 0.046f};
+            pos[STICK] = new float[] {0.145f, 0.76f, 0.115f};
+            pos[RSTICK] = new float[] {0.700f, 0.78f, 0.100f};
         } else {
             stickMode = 1;
         }
@@ -577,7 +624,8 @@ public class ControlsEditorPanel extends FrameLayout {
     String controlLabel(int i) {
         if (i == SLOW) return slowmoMode == 3 ? "SL" : (slowmoSpeed + "");
         if (i >= MACRO_FIRST) return macros[i - MACRO_FIRST].label;
-        if (i == STICK) return "Stick";
+        if (i == STICK) return "L-Stick";
+        if (i == RSTICK) return "R-Stick";
         return bbtagLabels ? LABELS_BBTAG[i] : LABELS_SWITCH[i];
     }
 
@@ -600,7 +648,16 @@ public class ControlsEditorPanel extends FrameLayout {
             return String.format(Locale.US, "M%d [%s] %s:%s · %d%%",
                     i - MACRO_FIRST + 1, m.label, m.type, m.spec, pct);
         }
-        if (i == STICK) return String.format(Locale.US, "Stick · %d%%", pct);
+        if (i == STICK) {
+            String[] mEs = {"Fijo 8-dir", "Flotante 8-dir", "Analógico"};
+            String[] mEn = {"Fixed 8-Way", "Floating 8-Way", "Classic"};
+            return String.format(Locale.US, "Left Stick (%s) · %d%%", (es ? mEs : mEn)[stickMode], pct);
+        }
+        if (i == RSTICK) {
+            String[] mEs = {"Fijo", "Flotante", "Clásico"};
+            String[] mEn = {"Fixed", "Floating", "Classic"};
+            return String.format(Locale.US, "Right Stick (%s) · %d%%", (es ? mEs : mEn)[rstickMode], pct);
+        }
         String lbl = controlLabel(i);
         return String.format(Locale.US, "%s (%s) · %d%%", NAMES[i], lbl, pct);
     }
@@ -608,10 +665,44 @@ public class ControlsEditorPanel extends FrameLayout {
     void updateInspector() {
         inspectorInfo.setText(describeControl(selected));
         boolean hasSel = selected >= 0;
-        inspectorEditBtn.setVisibility(hasSel && (selected == SLOW || selected == FREW || selected == FSTEP || selected >= MACRO_FIRST)
+        inspectorEditBtn.setVisibility(hasSel && (selected == STICK || selected == RSTICK || selected == SLOW
+                || selected == FREW || selected == FSTEP || selected >= MACRO_FIRST)
                 ? View.VISIBLE : View.GONE);
         inspectorHideBtn.setVisibility(hasSel ? View.VISIBLE : View.GONE);
         inspectorHideBtn.setText(selected >= MACRO_FIRST ? t("Borrar", "Delete") : t("Ocultar", "Hide"));
+    }
+
+    void showStickModeDialog(final boolean rightStick) {
+        final int[] values = {1, 0, 2};
+        final String[] labels = rightStick
+                ? new String[] {
+                        t("Flotante (Antideriva — aparece bajo el pulgar)", "Floating (Anti-Drift — spawns under thumb)"),
+                        t("Fijo (anclado en el círculo)", "Fixed (anchored at drawn ring)"),
+                        t("Flotante clásico (cámara libre)", "Classic Floating (free camera drag)")
+                }
+                : new String[] {
+                        t("Flotante 8-dir (Lucha — aparece bajo el pulgar)", "Floating 8-Way (Fighting — spawns under thumb)"),
+                        t("Fijo 8-dir (Arcade — anclado en el círculo)", "Fixed 8-Way (Arcade — anchored at ring)"),
+                        t("Analógico clásico (flotante)", "Classic Analog (floating)")
+                };
+        int curMode = rightStick ? rstickMode : stickMode;
+        int curIdx = 0;
+        for (int i = 0; i < values.length; i++) if (values[i] == curMode) curIdx = i;
+        new AlertDialog.Builder(host)
+                .setTitle(rightStick ? t("Modo del Stick derecho (R-Stick)", "Right Stick Mode (R-Stick)")
+                        : t("Modo del Stick izquierdo (L-Stick)", "Left Stick Mode (L-Stick)"))
+                .setSingleChoiceItems(labels, curIdx, new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface d, int which) {
+                        if (rightStick) rstickMode = values[which];
+                        else stickMode = values[which];
+                        updateInspector();
+                        view.invalidate();
+                        d.dismiss();
+                    }
+                })
+                .setNegativeButton(t("Cerrar", "Close"), null)
+                .show();
     }
 
     void showFrameStepPicker() {
@@ -648,8 +739,9 @@ public class ControlsEditorPanel extends FrameLayout {
                 if (vis[k]) pos[k][2] = Math.max(0.035f, Math.min(0.130f, pos[k][2] + delta));
             }
         } else {
-            float minR = selected == STICK ? 0.070f : 0.030f;
-            float maxR = selected == STICK ? 0.220f : 0.140f;
+            boolean isStick = (selected == STICK || selected == RSTICK);
+            float minR = isStick ? 0.065f : 0.030f;
+            float maxR = isStick ? 0.220f : 0.140f;
             pos[selected][2] = Math.max(minR, Math.min(maxR, pos[selected][2] + delta));
         }
         updateInspector();
@@ -666,6 +758,8 @@ public class ControlsEditorPanel extends FrameLayout {
                         "BBTAG Arcade Stick (Fixed 8-Way Stick + 3 macros)"),
                 t("BBTAG Completo (D-Pad + Stick + 3 macros)",
                         "BBTAG Full (D-Pad + Stick + 3 macros)"),
+                t("Mando Nintendo Switch completo (todos los botones + L3/R3 + Stick R)",
+                        "Full Nintendo Switch Controller (All Buttons + L3/R3 + R-Stick)"),
                 t("Clásico predeterminado (sin macros)",
                         "Classic Default (no macros)")
         };
@@ -742,50 +836,70 @@ public class ControlsEditorPanel extends FrameLayout {
 
     void showVisibilityDialog() {
         final String[] names = {
-                bbtagLabels ? "C (Switch A)" : "A",
-                bbtagLabels ? "D (Switch B)" : "B",
-                bbtagLabels ? "B (Switch X)" : "X",
-                bbtagLabels ? "A (Switch Y)" : "Y",
-                bbtagLabels ? "P (Switch R)" : "R",
+                bbtagLabels ? "A (BBTAG C)" : "A",
+                bbtagLabels ? "B (BBTAG D)" : "B",
+                bbtagLabels ? "X (BBTAG B)" : "X",
+                bbtagLabels ? "Y (BBTAG A)" : "Y",
+                bbtagLabels ? "R (BBTAG P)" : "R",
                 "ZR", "L", "ZL", "− (Minus)", "+ (Plus)",
-                t("Cruceta (D-Pad 8-dir)", "D-Pad (8-Way)"),
-                t("Stick virtual", "Virtual Stick"),
+                t("L3 (Clic Stick izquierdo)", "L3 (Left Stick Click)"),
+                t("R3 (Clic Stick derecho)", "R3 (Right Stick Click)"),
+                t("Cruceta (D-Pad 8-dir: ▲ ▼ ◀ ▶)", "D-Pad (8-Way: ▲ ▼ ◀ ▶)"),
+                t("Stick izquierdo (L-Stick)", "Left Stick (L-Stick)"),
+                t("Stick derecho (R-Stick)", "Right Stick (R-Stick)"),
                 t("Botón Cámara Lenta (SLOW)", "Slow-Motion Button (SLOW)"),
-                t("Botón Avanzar +1 / mant. jugar (F+)", "Frame +1 / Hold to Play (F+)"),
-                t("Botón Rebobinar -1 / mant. jugar (F-)", "Rewind -1 / Hold to Play (F-)")
+                t("Botón Avanzar +" + frameStepCount + "f / mant. jugar (F+)", "Frame +" + frameStepCount + "f / Hold to Play (F+)"),
+                t("Botón Rebobinar -" + frameStepCount + "f / mant. jugar (F-)", "Rewind -" + frameStepCount + "f / Hold to Play (F-)")
         };
         final boolean[] checked = {
                 vis[0], vis[1], vis[2], vis[3], vis[4], vis[5], vis[6], vis[7], vis[8], vis[9],
+                vis[L3], vis[R3],
                 vis[DPAD_FIRST] || vis[DPAD_FIRST + 1] || vis[DPAD_FIRST + 2] || vis[DPAD_FIRST + 3],
-                vis[STICK],
+                vis[STICK], vis[RSTICK],
                 slowmoMode > 0 && vis[SLOW],
                 frameCtrlEnabled && vis[FSTEP],
                 frameCtrlEnabled && vis[FREW]
         };
         new AlertDialog.Builder(host)
-                .setTitle(t("Mostrar / Ocultar controles", "Show / Hide Controls"))
+                .setTitle(t("Añadir / Ocultar botones Nintendo Switch", "Add / Hide Nintendo Switch Buttons"))
                 .setMultiChoiceItems(names, checked, new DialogInterface.OnMultiChoiceClickListener() {
                     @Override
                     public void onClick(DialogInterface d, int which, boolean isChecked) {
                         checked[which] = isChecked;
                     }
                 })
+                .setNeutralButton(t("Todos Switch", "All Switch"), new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface d, int w) {
+                        for (int k = 0; k <= 9; k++) vis[k] = true;
+                        vis[L3] = true;
+                        vis[R3] = true;
+                        for (int k = DPAD_FIRST; k <= DPAD_LAST; k++) vis[k] = true;
+                        vis[STICK] = true;
+                        vis[RSTICK] = true;
+                        updateInspector();
+                        view.invalidate();
+                    }
+                })
                 .setPositiveButton("OK", new DialogInterface.OnClickListener() {
                     @Override
                     public void onClick(DialogInterface d, int w) {
                         for (int k = 0; k <= 9; k++) vis[k] = checked[k];
-                        for (int k = DPAD_FIRST; k <= DPAD_LAST; k++) vis[k] = checked[10];
-                        vis[STICK] = checked[11];
-                        if (checked[12]) {
+                        vis[L3] = checked[10];
+                        vis[R3] = checked[11];
+                        for (int k = DPAD_FIRST; k <= DPAD_LAST; k++) vis[k] = checked[12];
+                        vis[STICK] = checked[13];
+                        vis[RSTICK] = checked[14];
+                        if (checked[15]) {
                             if (slowmoMode == 0) slowmoMode = 1;
                             vis[SLOW] = true;
                         } else {
                             slowmoMode = 0;
                             vis[SLOW] = false;
                         }
-                        vis[FSTEP] = checked[13];
-                        vis[FREW] = checked[14];
-                        frameCtrlEnabled = checked[13] || checked[14];
+                        vis[FSTEP] = checked[16];
+                        vis[FREW] = checked[17];
+                        frameCtrlEnabled = checked[16] || checked[17];
                         updateFrameBtn();
                         if (selected >= 0 && !vis[selected]) selected = -1;
                         updateInspector();
@@ -875,10 +989,10 @@ public class ControlsEditorPanel extends FrameLayout {
     }
 
     void showCustomComboDialog(final int slot) {
-        final String[] tokens = {"Y", "X", "A", "B", "R", "ZR", "L", "ZL", "L3", "R3", "UP", "DOWN", "LEFT", "RIGHT"};
+        final String[] tokens = {"Y", "X", "A", "B", "R", "ZR", "L", "ZL", "L3", "R3", "PLUS", "MINUS", "UP", "DOWN", "LEFT", "RIGHT"};
         final String[] labels = {
                 "Y (BBTAG A — Light)", "X (BBTAG B — Heavy)", "A (BBTAG C — Clash)", "B (BBTAG D — Tag)",
-                "R (BBTAG P — Partner)", "ZR", "L", "ZL", "L3", "R3",
+                "R (BBTAG P — Partner)", "ZR", "L", "ZL", "L3", "R3", "+ (Plus)", "− (Minus)",
                 "▲ Up", "▼ Down", "◀ Left", "▶ Right"
         };
         final boolean[] checked = new boolean[tokens.length];
@@ -1004,6 +1118,7 @@ public class ControlsEditorPanel extends FrameLayout {
         config.put("NX_FRAME_CTRL", frameCtrlEnabled ? "1" : "0");
         config.put("NX_FRAME_STEP", String.valueOf(frameStepCount));
         config.put("NX_TOUCH_STICK_MODE", String.valueOf(stickMode));
+        config.put("NX_TOUCH_RSTICK_MODE", String.valueOf(rstickMode));
         if (Launcher.writeConfig(configFile(), config)) {
             Toast.makeText(host, t("Controles y macros guardados", "Controls & macros saved"),
                     Toast.LENGTH_SHORT).show();
@@ -1031,7 +1146,7 @@ public class ControlsEditorPanel extends FrameLayout {
         }
 
         float radius(int i) {
-            return pos[i][2] * (i == STICK ? 1f : sizeScale) * getHeight();
+            return pos[i][2] * ((i == STICK || i == RSTICK) ? 1f : sizeScale) * getHeight();
         }
 
         boolean isActive(int i) {
@@ -1056,7 +1171,7 @@ public class ControlsEditorPanel extends FrameLayout {
         int baseColor(int i) {
             if (i == SLOW) return Color.rgb(24, 196, 138);
             if (i >= FRAME_FIRST && i <= FRAME_LAST) return Color.rgb(242, 162, 42);
-            if (i == STICK) return Color.rgb(45, 212, 191);
+            if (i == STICK || i == RSTICK) return Color.rgb(45, 212, 191);
             if (i >= DPAD_FIRST && i <= DPAD_LAST) return Color.rgb(90, 200, 250);
             if (i >= MACRO_FIRST) {
                 return "SEQ".equals(macros[i - MACRO_FIRST].type)
@@ -1123,13 +1238,15 @@ public class ControlsEditorPanel extends FrameLayout {
                 paint.setColor(Color.WHITE);
                 paint.setTextAlign(Paint.Align.CENTER);
                 String label = controlLabel(i);
-                float textSize = i == STICK ? r * 0.28f : (label.length() > 1 ? r * 0.62f : r * 0.80f);
+                float textSize = (i == STICK || i == RSTICK) ? r * 0.28f : (label.length() > 1 ? r * 0.62f : r * 0.80f);
                 paint.setTextSize(textSize);
                 c.drawText(label, cx, cy - (paint.ascent() + paint.descent()) / 2f, paint);
 
-                if (i == SLOW || i >= MACRO_FIRST || (i >= FRAME_FIRST && i <= FRAME_LAST)) {
+                if (i == STICK || i == RSTICK || i == SLOW || i >= MACRO_FIRST || (i >= FRAME_FIRST && i <= FRAME_LAST)) {
                     String sub;
-                    if (i == SLOW) sub = slowmoMode == 3 ? "CYC" : (slowmoMode == 2 ? "HLD" : "TGL");
+                    if (i == STICK) sub = stickMode == 0 ? "FIX" : (stickMode == 1 ? "FLT" : "ANA");
+                    else if (i == RSTICK) sub = rstickMode == 0 ? "FIX" : (rstickMode == 1 ? "FLT" : "ANA");
+                    else if (i == SLOW) sub = slowmoMode == 3 ? "CYC" : (slowmoMode == 2 ? "HLD" : "TGL");
                     else if (i == FREW) sub = "-" + frameStepCount + "F";
                     else if (i == FSTEP) sub = "+" + frameStepCount + "F";
                     else sub = macros[i - MACRO_FIRST].type;
