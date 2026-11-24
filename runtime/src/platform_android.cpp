@@ -577,6 +577,12 @@ void on_cmd(android_app* app, int32_t cmd) {
             g_visible = true;
             request_frame_rate(app->window);
             request_immersive();
+            request_paused_redraw();
+            break;
+        case APP_CMD_WINDOW_RESIZED:
+        case APP_CMD_CONFIG_CHANGED:
+            request_immersive();
+            request_paused_redraw();
             break;
         case APP_CMD_TERM_WINDOW:  // the window goes away once this returns
             g_window = nullptr;
@@ -652,14 +658,14 @@ void hide_system_bars(JNIEnv* env, jobject activity) {
     if (env->ExceptionCheck()) env->ExceptionClear();
 }
 
-void open_menu_on_ui(JNIEnv* env, jobject activity) {
+void call_activity_void(JNIEnv* env, jobject activity, const char* method_name) {
     if (!env || !activity) return;
     jclass act = env->GetObjectClass(activity);
     if (!act || env->ExceptionCheck()) {
         if (env->ExceptionCheck()) env->ExceptionClear();
         return;
     }
-    jmethodID m = env->GetMethodID(act, "openMenuFromNative", "()V");
+    jmethodID m = env->GetMethodID(act, method_name, "()V");
     if (env->ExceptionCheck()) {
         env->ExceptionClear();
         return;
@@ -672,16 +678,22 @@ int on_ui_request(int fd, int, void*) {
     char buf[32];
     bool want_immersive = false;
     bool want_menu = false;
+    bool want_replay = false;
+    bool want_pause_prompt = false;
     ssize_t n;
     while ((n = read(fd, buf, sizeof buf)) > 0) {
         for (ssize_t i = 0; i < n; i++) {
             if (buf[i] == 1) want_immersive = true;
             else if (buf[i] == 2) want_menu = true;
+            else if (buf[i] == 3) want_replay = true;
+            else if (buf[i] == 4) want_pause_prompt = true;
         }
     }
     if (g_activity) {
         if (want_immersive) hide_system_bars(g_activity->env, g_activity->clazz);
-        if (want_menu) open_menu_on_ui(g_activity->env, g_activity->clazz);
+        if (want_menu) call_activity_void(g_activity->env, g_activity->clazz, "openMenuFromNative");
+        if (want_replay) call_activity_void(g_activity->env, g_activity->clazz, "openReplayFromNative");
+        if (want_pause_prompt) call_activity_void(g_activity->env, g_activity->clazz, "showPauseReplayPromptFromNative");
     }
     return 1;
 }
@@ -698,7 +710,7 @@ void reload_config_from_disk(bool reset_speed) {
                           "NX_TOUCH_MIRROR", "NX_TOUCH_LAYOUT", "NX_TOUCH_MACROS", "NX_TOUCH_LABELS",
                           "NX_TOUCH_STICK_MODE", "NX_TOUCH_RSTICK_MODE", "NX_TOUCH_STICK_DPAD", "NX_TOUCH_DIAG",
                           "NX_SLOWMO_MODE", "NX_SLOWMO_SPEED", "NX_FRAME_CTRL", "NX_FRAME_STEP",
-                          "NX_REWIND_BUFFER", "NX_REWIND_QUALITY"})
+                          "NX_REWIND_BUFFER", "NX_REWIND_QUALITY", "NX_REPLAY_PAUSE_PROMPT"})
         unsetenv(k);
     std::ifstream f(nx::plat::g_root + "/config.txt");
     std::string line;
@@ -712,6 +724,7 @@ void reload_config_from_disk(bool reset_speed) {
                                  key == "NX_GAMEPAD_LAYOUT" || key == "NX_GAMEPAD_BINDS" ||
                                  key == "NX_FRAME_CTRL" || key == "NX_FRAME_STEP" ||
                                  key == "NX_REWIND_BUFFER" || key == "NX_REWIND_QUALITY" ||
+                                 key == "NX_REPLAY_PAUSE_PROMPT" ||
                                  key.rfind("NX_TOUCH_", 0) == 0 || key.rfind("NX_SLOWMO_", 0) == 0;
             setenv(key.c_str(), value.c_str(), refresh ? 1 : 0);
         }
@@ -724,6 +737,14 @@ void reload_config_from_disk(bool reset_speed) {
 namespace nx::plat {
 void notify_open_menu() {
     char c = 2;
+    if (g_ui_pipe[1] >= 0) (void)write(g_ui_pipe[1], &c, 1);
+}
+void notify_open_replay() {
+    char c = 3;
+    if (g_ui_pipe[1] >= 0) (void)write(g_ui_pipe[1], &c, 1);
+}
+void notify_pause_prompt() {
+    char c = 4;
     if (g_ui_pipe[1] >= 0) (void)write(g_ui_pipe[1], &c, 1);
 }
 }  // namespace nx::plat
@@ -774,6 +795,107 @@ extern "C" JNIEXPORT jlong JNICALL Java_io_github_bbtagrecomp_GameActivity_nativ
 }
 extern "C" JNIEXPORT void JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeLeaveGame(JNIEnv*, jclass) {
     nx::plat::leave_game();
+}
+
+// Instant Replay Studio JNI bridge (playback, slow-mo, rewind/forward, A-B loop, 2D camera zoom & pan, Switch controls).
+extern "C" JNIEXPORT jboolean JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeEnterInstantReplay(JNIEnv*, jclass, jboolean fromPause) {
+    nx::plat::clear_touch_state();
+    return nx::plat::enter_instant_replay(fromPause != JNI_FALSE) ? JNI_TRUE : JNI_FALSE;
+}
+extern "C" JNIEXPORT void JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeExitInstantReplay(JNIEnv*, jclass) {
+    nx::plat::clear_touch_state();
+    nx::plat::exit_instant_replay();
+}
+extern "C" JNIEXPORT jboolean JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeIsInstantReplayActive(JNIEnv*, jclass) {
+    return nx::plat::instant_replay_active() ? JNI_TRUE : JNI_FALSE;
+}
+extern "C" JNIEXPORT jboolean JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeConsumeReplayExitRequest(JNIEnv*, jclass) {
+    return nx::plat::consume_instant_replay_exit_request() ? JNI_TRUE : JNI_FALSE;
+}
+extern "C" JNIEXPORT void JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeGetReplayStatus(JNIEnv* env, jclass, jintArray intsOut, jfloatArray floatsOut) {
+    auto st = nx::plat::instant_replay_status();
+    if (intsOut && env->GetArrayLength(intsOut) >= 12) {
+        jint buf[12] = {
+            st.active ? 1 : 0,
+            st.playing ? 1 : 0,
+            st.reverse ? 1 : 0,
+            st.hud_hidden ? 1 : 0,
+            st.frame_index,
+            st.clip_count,
+            st.loop_a,
+            st.loop_b,
+            st.speed_pct,
+            jint(st.width),
+            jint(st.height),
+            (st.yuv ? 1 : 0) | (st.trim_active ? 2 : 0) | (st.exit_requested ? 4 : 0) | ((st.cam_rot & 3) << 3)
+        };
+        env->SetIntArrayRegion(intsOut, 0, 12, buf);
+    }
+    if (floatsOut && env->GetArrayLength(floatsOut) >= 3) {
+        jfloat fbuf[3] = {st.zoom, st.cam_x, st.cam_y};
+        env->SetFloatArrayRegion(floatsOut, 0, 3, fbuf);
+    }
+}
+extern "C" JNIEXPORT void JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeReplayTogglePlay(JNIEnv*, jclass) {
+    nx::plat::replay_toggle_play();
+}
+extern "C" JNIEXPORT void JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeReplaySetPlaying(JNIEnv*, jclass, jboolean playing) {
+    nx::plat::replay_set_playing(playing != JNI_FALSE);
+}
+extern "C" JNIEXPORT void JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeReplayToggleReverse(JNIEnv*, jclass) {
+    nx::plat::replay_toggle_reverse();
+}
+extern "C" JNIEXPORT void JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeReplayStep(JNIEnv*, jclass, jint delta) {
+    nx::plat::replay_step_frames(int(delta));
+}
+extern "C" JNIEXPORT void JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeReplayScrub(JNIEnv*, jclass, jint frameIndex) {
+    nx::plat::replay_scrub_to(int(frameIndex));
+}
+extern "C" JNIEXPORT void JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeReplaySetSpeed(JNIEnv*, jclass, jint pct) {
+    nx::plat::replay_set_speed_pct(int(pct));
+}
+extern "C" JNIEXPORT void JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeReplayCycleSpeed(JNIEnv*, jclass, jint dir) {
+    nx::plat::replay_cycle_speed(int(dir));
+}
+extern "C" JNIEXPORT void JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeReplayToggleAbLoop(JNIEnv*, jclass) {
+    nx::plat::replay_toggle_ab_loop();
+}
+extern "C" JNIEXPORT void JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeReplayClearAbLoop(JNIEnv*, jclass) {
+    nx::plat::replay_clear_ab_loop();
+}
+extern "C" JNIEXPORT void JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeReplayJumpStart(JNIEnv*, jclass) {
+    nx::plat::replay_jump_start();
+}
+extern "C" JNIEXPORT void JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeReplayToggleTrim(JNIEnv*, jclass) {
+    nx::plat::replay_toggle_trim();
+}
+extern "C" JNIEXPORT void JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeReplayPanBy(JNIEnv*, jclass, jfloat dx, jfloat dy) {
+    nx::plat::replay_pan_by(float(dx), float(dy));
+}
+extern "C" JNIEXPORT void JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeReplayZoomBy(JNIEnv*, jclass, jfloat factor, jfloat fx, jfloat fy) {
+    nx::plat::replay_zoom_by(float(factor), float(fx), float(fy));
+}
+extern "C" JNIEXPORT void JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeReplayResetCamera(JNIEnv*, jclass) {
+    nx::plat::replay_reset_camera();
+}
+extern "C" JNIEXPORT void JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeReplayCycleZoomPreset(JNIEnv*, jclass) {
+    nx::plat::replay_cycle_zoom_preset();
+}
+extern "C" JNIEXPORT void JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeReplayRotateCamera(JNIEnv*, jclass, jint quarterTurnsCw) {
+    nx::plat::replay_rotate_camera(int(quarterTurnsCw));
+}
+extern "C" JNIEXPORT void JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeReplaySetCameraRot(JNIEnv*, jclass, jint quarterTurnsCw) {
+    nx::plat::replay_set_camera_rot(int(quarterTurnsCw));
+}
+extern "C" JNIEXPORT void JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeReplayToggleHud(JNIEnv*, jclass) {
+    nx::plat::replay_toggle_hud();
+}
+extern "C" JNIEXPORT void JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeReplaySetHoldScrub(JNIEnv*, jclass, jint dir) {
+    nx::plat::replay_set_hold_scrub(int(dir));
+}
+extern "C" JNIEXPORT void JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeReplayUpdatePad(JNIEnv*, jclass, jlong buttons, jfloat lx, jfloat ly, jfloat rx, jfloat ry, jfloat lt, jfloat rt) {
+    nx::plat::replay_update_pad(uint64_t(buttons), float(lx), float(ly), float(rx), float(ry), float(lt), float(rt),
+                                nx::plat::monotonic_ns());
 }
 
 extern "C" JNIEXPORT void ANativeActivity_onCreate(ANativeActivity* activity, void* saved, size_t size) {

@@ -706,12 +706,21 @@ void QueuePresentTexture(CPU& c) {
 #if NX_NCE
                     nce::sync_tick_offset();
 #endif
-                    if (plat::poll_frame_hold_resume(plat::monotonic_ns())) break;
-                    if (plat::consume_frame_step() > 0) break;
-                    if (plat::consume_paused_redraw() && last_texture) {
+                    const uint64_t now_p = plat::monotonic_ns();
+                    const bool replay_anim = plat::tick_instant_replay(now_p);
+                    if (!plat::instant_replay_active()) {
+                        if (plat::poll_frame_hold_resume(now_p)) break;
+                        if (plat::consume_frame_step() > 0) break;
+                    }
+                    if ((plat::consume_paused_redraw() || replay_anim) && last_texture) {
                         worker_wait(worker_run([last_texture, last_crop] { gpu_present(last_texture, last_crop.data(), true); }));
                     }
-                    plat::sleep_ns(8'000'000);
+                    if (replay_anim) {
+                        const uint64_t elapsed = plat::monotonic_ns() - now_p;
+                        if (elapsed < 16'000'000ull) plat::sleep_ns(int64_t(16'000'000ull - elapsed));
+                    } else {
+                        plat::sleep_ns(8'000'000);
+                    }
                 }
 #if NX_NCE
                 nce::sync_tick_offset();

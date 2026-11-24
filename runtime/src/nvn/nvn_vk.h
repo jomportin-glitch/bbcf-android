@@ -76,16 +76,18 @@ bool present_pass_wanted();
 bool present_pass_targets(VkFormat format, const std::vector<VkImage>& images, VkExtent2D extent,
                           VkSurfaceTransformFlagBitsKHR transform);
 bool present_pass_record(VkCommandBuffer cb, GpuImage& src, const int32_t* crop, uint32_t index,
-                         bool is_paused_redraw = false);
+                         bool is_paused_redraw = false, bool is_yuv_history = false);
 void present_pass_release();  // its views of the swapchain images, before the swapchain is destroyed
 bool present_pass_failed();   // the pass could not be made: frames are blitted, upright
 GpuImage* present_pass_test_target();  // NX_PRESENT_TEST: an offscreen "display" for the pass (headless dumps)
-// Visual frame-history ring buffer (nvn_present.cpp) for frame-by-frame visual rewind while paused.
+// Visual frame-history ring buffer (nvn_present.cpp) for frame-by-frame rewind and Instant Replay Studio.
 int present_history_capacity();
 int present_history_quality();
-void present_history_sync(int want_frames, int want_quality);
+bool present_history_is_yuv();
+void present_history_sync(int want_frames, int want_quality, uint32_t src_w = 0, uint32_t src_h = 0);
 void present_history_capture(VkCommandBuffer cb, GpuImage& src, const int32_t* crop);
 GpuImage* present_history_image(int rewind_offset);
+GpuImage* present_history_image_exact(int offset_from_newest);
 // nvn_bc.cpp: BC textures decoded on the CPU where the GPU has no textureCompressionBC (NX_FORCE_BC_DECODE=1 anyway).
 bool bc_host_decode(uint32_t nvn_format);         // a BC format this device cannot sample (BC6H excepted)
 VkFormat bc_decoded_format(uint32_t nvn_format);  // what it is stored as instead

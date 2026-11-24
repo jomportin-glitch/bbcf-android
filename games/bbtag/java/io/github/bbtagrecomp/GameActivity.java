@@ -3,6 +3,8 @@ package io.github.bbtagrecomp;
 import android.app.AlertDialog;
 import android.app.NativeActivity;
 import android.content.DialogInterface;
+import android.content.pm.ActivityInfo;
+import android.content.res.Configuration;
 import android.graphics.Color;
 import android.graphics.PixelFormat;
 import android.graphics.Rect;
@@ -75,6 +77,33 @@ public class GameActivity extends NativeActivity {
     private static native long nativeGetFrameNumber();
     private static native void nativeLeaveGame();
 
+    // Instant Replay Studio JNI bridge (package-private for InstantReplayOverlay).
+    static native boolean nativeEnterInstantReplay(boolean fromPause);
+    static native void nativeExitInstantReplay();
+    static native boolean nativeIsInstantReplayActive();
+    static native boolean nativeConsumeReplayExitRequest();
+    static native void nativeGetReplayStatus(int[] intsOut, float[] floatsOut);
+    static native void nativeReplayTogglePlay();
+    static native void nativeReplaySetPlaying(boolean playing);
+    static native void nativeReplayToggleReverse();
+    static native void nativeReplayStep(int delta);
+    static native void nativeReplayScrub(int frameIndex);
+    static native void nativeReplaySetSpeed(int pct);
+    static native void nativeReplayCycleSpeed(int dir);
+    static native void nativeReplayToggleAbLoop();
+    static native void nativeReplayClearAbLoop();
+    static native void nativeReplayJumpStart();
+    static native void nativeReplayToggleTrim();
+    static native void nativeReplayPanBy(float dx, float dy);
+    static native void nativeReplayZoomBy(float factor, float fx, float fy);
+    static native void nativeReplayResetCamera();
+    static native void nativeReplayCycleZoomPreset();
+    static native void nativeReplayRotateCamera(int quarterTurnsCw);
+    static native void nativeReplaySetCameraRot(int quarterTurnsCw);
+    static native void nativeReplayToggleHud();
+    static native void nativeReplaySetHoldScrub(int dir);
+    static native void nativeReplayUpdatePad(long buttons, float lx, float ly, float rx, float ry, float lt, float rt);
+
     private final boolean es = Locale.getDefault().getLanguage().equals("es");
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final Map<String, String> config = new LinkedHashMap<>();
@@ -82,16 +111,22 @@ public class GameActivity extends NativeActivity {
     private View edgePanel;
     private FrameLayout menuPanel;
     private FrameLayout editorPanel;
+    private InstantReplayOverlay replayPanel;
+    private LinearLayout pausePromptPanel;
     private LinearLayout pauseBarPanel;
     private TextView pauseBarLabel;
     private boolean edgeAttached;
     private boolean pauseBarAttached;
     private boolean menuOpen;
     private boolean editorOpen;
+    private boolean replayOpen;
+    private boolean replayPortrait;
+    private boolean pausePromptAttached;
 
     // Live UI references inside the open sidebar so frame/speed controls refresh instantly.
     private TextView menuSubtitle;
     private TextView frameStatusText;
+    private Button menuReplayBtn;
     private Button pauseToggleBtn;
     private Button menuRewBtn;
     private Button menuStepBtn;
@@ -99,6 +134,11 @@ public class GameActivity extends NativeActivity {
     private Button pauseBarStepBtn;
     private final List<Button> speedChips = new ArrayList<>();
     private final int[] speedChipVals = {100, 75, 50, 35, 25, 10};
+
+    private final Runnable hidePausePromptTask = new Runnable() {
+        @Override
+        public void run() { removePausePrompt(); }
+    };
 
     private String t(String spanish, String english) { return es ? spanish : english; }
 
@@ -118,7 +158,7 @@ public class GameActivity extends NativeActivity {
             if (isFinishing() || isDestroyed()) return;
             if (nativeOk) {
                 boolean upaused = nativeIsUserFramePaused();
-                if (upaused && !menuOpen && !editorOpen) {
+                if (upaused && !menuOpen && !editorOpen && !replayOpen) {
                     ensurePauseBar();
                     refreshPauseBarText();
                 } else {
@@ -172,13 +212,26 @@ public class GameActivity extends NativeActivity {
     @Override
     protected void onDestroy() {
         ui.removeCallbacks(pausePollTask);
+        ui.removeCallbacks(hidePausePromptTask);
         if (nativeOk) {
             try {
+                nativeExitInstantReplay();
                 nativeSetOverlaySuppressed(false);
                 nativeSetMenuPaused(false);
             } catch (Throwable ignored) {
             }
         }
+        if (replayPanel != null) {
+            replayPanel.cleanup();
+            removePanelQuiet(replayPanel);
+            replayPanel = null;
+        }
+        replayOpen = false;
+        if (replayPortrait) {
+            replayPortrait = false;
+            try { setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE); } catch (Throwable ignored) {}
+        }
+        removePausePrompt();
         removePanelQuiet(editorPanel);
         editorPanel = null;
         editorOpen = false;
@@ -213,8 +266,20 @@ public class GameActivity extends NativeActivity {
 
     /** Called from C++ (platform_android.cpp UI pipe) when a swipe from the outer left edge is detected on the game surface. */
     public void openMenuFromNative() {
-        if (isFinishing() || isDestroyed() || menuOpen || editorOpen) return;
+        if (isFinishing() || isDestroyed() || menuOpen || editorOpen || replayOpen) return;
         openSidebar();
+    }
+
+    /** Called from C++ when the Instant Replay hotkey or on-screen RP button is triggered. */
+    public void openReplayFromNative() {
+        if (isFinishing() || isDestroyed() || editorOpen || replayOpen) return;
+        openInstantReplay(false);
+    }
+
+    /** Called from C++ when the player presses + (Start) during battle to pause BBTAG. */
+    public void showPauseReplayPromptFromNative() {
+        if (isFinishing() || isDestroyed() || menuOpen || editorOpen || replayOpen) return;
+        showPauseReplayPrompt();
     }
 
     // ---- Outer-left-edge grab strip ----------------------------------------------------------------------------
@@ -338,6 +403,7 @@ public class GameActivity extends NativeActivity {
             int step = FrameStepDialog.readStep(Launcher.readConfig(configFile()));
             pauseBarRewBtn = miniBarBtn("◀-" + step, Color.argb(185, 168, 102, 24));
             pauseBarStepBtn = miniBarBtn("+" + step + "▶", Color.argb(185, 30, 122, 198));
+            Button replayBtn = miniBarBtn("🎬", Color.argb(195, 22, 134, 186));
             Button playBtn = miniBarBtn("▶", Color.argb(185, 26, 138, 88));
             Button optBtn = miniBarBtn("☰", Color.argb(175, 52, 68, 92));
 
@@ -358,6 +424,12 @@ public class GameActivity extends NativeActivity {
                     }, 60);
                 }
             });
+            replayBtn.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    openInstantReplay(false);
+                }
+            });
             playBtn.setOnClickListener(new View.OnClickListener() {
                 @Override
                 public void onClick(View v) {
@@ -372,7 +444,7 @@ public class GameActivity extends NativeActivity {
                 }
             });
 
-            for (Button b : new Button[] {pauseBarRewBtn, pauseBarStepBtn, playBtn, optBtn}) {
+            for (Button b : new Button[] {pauseBarRewBtn, pauseBarStepBtn, replayBtn, playBtn, optBtn}) {
                 LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, dp(22));
                 lp.leftMargin = dp(3);
                 bar.addView(b, lp);
@@ -437,13 +509,199 @@ public class GameActivity extends NativeActivity {
         return b;
     }
 
+    // ---- Floating Pause-Menu Instant Replay Prompt (shown briefly when + is pressed in battle) -----------------
+
+    private void showPauseReplayPrompt() {
+        if (isFinishing() || isDestroyed() || menuOpen || editorOpen || replayOpen) return;
+        View decor = getWindow().getDecorView();
+        if (decor == null || decor.getWindowToken() == null) return;
+        ui.removeCallbacks(hidePausePromptTask);
+        if (!pausePromptAttached) {
+            try {
+                LinearLayout bar = new LinearLayout(this);
+                bar.setOrientation(LinearLayout.HORIZONTAL);
+                bar.setGravity(Gravity.CENTER_VERTICAL);
+                bar.setPadding(dp(8), dp(4), dp(8), dp(4));
+                bar.setBackground(pillBg(Color.argb(215, 10, 18, 34), Color.rgb(56, 192, 255), dp(1), dp(16)));
+
+                Button replayBtn = miniBarBtn(t("🎬 Instant Replay", "🎬 Instant Replay"), Color.rgb(24, 138, 208));
+                replayBtn.setTextSize(11);
+                replayBtn.setPadding(dp(10), 0, dp(10), 0);
+                replayBtn.setOnClickListener(new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        removePausePrompt();
+                        openInstantReplay(true);
+                    }
+                });
+
+                Button menuBtn = miniBarBtn("☰", Color.rgb(52, 68, 94));
+                menuBtn.setOnClickListener(new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        removePausePrompt();
+                        openSidebar();
+                    }
+                });
+
+                Button dismissBtn = miniBarBtn("✕", Color.rgb(86, 46, 56));
+                dismissBtn.setOnClickListener(new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) { removePausePrompt(); }
+                });
+
+                LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(-2, dp(28));
+                bar.addView(replayBtn, rlp);
+                LinearLayout.LayoutParams mlp = new LinearLayout.LayoutParams(-2, dp(28));
+                mlp.leftMargin = dp(5);
+                bar.addView(menuBtn, mlp);
+                LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(-2, dp(28));
+                dlp.leftMargin = dp(4);
+                bar.addView(dismissBtn, dlp);
+
+                WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
+                        WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
+                        WindowManager.LayoutParams.TYPE_APPLICATION_PANEL,
+                        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                                | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                                | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                        PixelFormat.TRANSLUCENT);
+                lp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
+                lp.y = dp(8);
+                lp.token = decor.getWindowToken();
+                lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+                lp.setTitle("bbtag-pause-replay-prompt");
+                getWindowManager().addView(bar, lp);
+                pausePromptPanel = bar;
+                pausePromptAttached = true;
+            } catch (Throwable t) {
+                Log.e(TAG, "Pause replay prompt failed: " + t);
+                return;
+            }
+        }
+        // Auto-hide after 8 seconds so it never lingers if + was pressed on Title Screen / menus.
+        ui.postDelayed(hidePausePromptTask, 8000);
+    }
+
+    private void removePausePrompt() {
+        ui.removeCallbacks(hidePausePromptTask);
+        if (!pausePromptAttached) return;
+        removePanelQuiet(pausePromptPanel);
+        pausePromptPanel = null;
+        pausePromptAttached = false;
+    }
+
+    // ---- Instant Replay Studio Overlay -------------------------------------------------------------------------
+
+    private void openInstantReplay(boolean fromPausePrompt) {
+        if (replayOpen || editorOpen || isFinishing() || isDestroyed() || !nativeOk) return;
+        View decor = getWindow().getDecorView();
+        if (decor == null || decor.getWindowToken() == null) return;
+
+        removePausePrompt();
+        removePauseBar();
+        if (menuOpen) {
+            menuOpen = false;
+            removePanelQuiet(menuPanel);
+            menuPanel = null;
+            menuSubtitle = null;
+            frameStatusText = null;
+            menuReplayBtn = null;
+            pauseToggleBtn = null;
+            menuRewBtn = null;
+            menuStepBtn = null;
+            speedChips.clear();
+            nativeSetMenuPaused(false);
+        }
+
+        if (!nativeEnterInstantReplay(fromPausePrompt)) {
+            Toast.makeText(this,
+                    t("Sin cuadros grabados para Instant Replay (activa el búfer en Ajustes)",
+                            "No recorded frames for Instant Replay (enable buffer in Settings)"),
+                    Toast.LENGTH_SHORT).show();
+            return;
+        }
+
+        replayOpen = true;
+        Map<String, String> cfg = Launcher.readConfig(configFile());
+        boolean swapAbxy = "1".equals(cfg.get("NX_GAMEPAD_LAYOUT"));
+
+        InstantReplayOverlay overlay = new InstantReplayOverlay(this, swapAbxy, new Runnable() {
+            @Override
+            public void run() { closeInstantReplay(); }
+        });
+
+        try {
+            WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
+                    WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT,
+                    WindowManager.LayoutParams.TYPE_APPLICATION_PANEL,
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                            | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                    PixelFormat.TRANSLUCENT);
+            lp.token = decor.getWindowToken();
+            lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+            lp.setTitle("bbtag-instant-replay");
+            getWindowManager().addView(overlay, lp);
+            replayPanel = overlay;
+            overlay.requestFocus();
+        } catch (Throwable t) {
+            replayOpen = false;
+            nativeExitInstantReplay();
+            Log.e(TAG, "Instant Replay overlay failed: " + t);
+        }
+    }
+
+    void setReplayPortrait(boolean portrait) {
+        if (!replayOpen) return;
+        replayPortrait = portrait;
+        try {
+            setRequestedOrientation(portrait
+                    ? ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                    : ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
+        } catch (Throwable t) {
+            Log.e(TAG, "setReplayPortrait failed: " + t);
+        }
+    }
+
+    boolean isReplayPortrait() { return replayPortrait; }
+
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        if (replayOpen && replayPanel != null) {
+            replayPanel.onOrientationChanged(newConfig.orientation == Configuration.ORIENTATION_PORTRAIT);
+        }
+    }
+
+    private void closeInstantReplay() {
+        if (!replayOpen) return;
+        replayOpen = false;
+        if (replayPanel != null) {
+            replayPanel.cleanup();
+            removePanelQuiet(replayPanel);
+            replayPanel = null;
+        }
+        if (replayPortrait) {
+            replayPortrait = false;
+            try {
+                setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
+            } catch (Throwable ignored) {
+            }
+        }
+        if (nativeOk) {
+            nativeExitInstantReplay();
+            if (nativeIsUserFramePaused()) ensurePauseBar();
+        }
+    }
+
     // ---- In-Game Sidebar Drawer --------------------------------------------------------------------------------
 
     private void openSidebar() {
-        if (menuOpen || editorOpen || isFinishing() || isDestroyed()) return;
+        if (menuOpen || editorOpen || replayOpen || isFinishing() || isDestroyed()) return;
         View decor = getWindow().getDecorView();
         if (decor == null || decor.getWindowToken() == null) return;
         menuOpen = true;
+        removePausePrompt();
         removePauseBar();
         if (nativeOk) nativeSetMenuPaused(true);
 
@@ -531,8 +789,20 @@ public class GameActivity extends NativeActivity {
         body.setOrientation(LinearLayout.VERTICAL);
         body.setPadding(0, 0, 0, dp(12));
 
-        // 1. Frame & Speed Controls section
-        body.addView(sectionHeader(t("Control de cuadros y cámara lenta", "Frame & Slow-Motion Controls")));
+        // 1. Instant Replay & Frame/Speed Controls section
+        body.addView(sectionHeader(t("Instant Replay, cuadros y cámara lenta", "Instant Replay, Frame & Slow-Mo")));
+
+        menuReplayBtn = actionBtn(t("🎬 Ver Instant Replay (Zoom / Pan / Lenta)", "🎬 Instant Replay Studio (Zoom / Pan / Slow-Mo)"),
+                Color.rgb(20, 128, 198));
+        menuReplayBtn.setTextSize(13);
+        menuReplayBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) { openInstantReplay(true); }
+        });
+        LinearLayout.LayoutParams rblp = new LinearLayout.LayoutParams(-1, dp(42));
+        rblp.topMargin = dp(4);
+        rblp.bottomMargin = dp(6);
+        body.addView(menuReplayBtn, rblp);
 
         LinearLayout frameRow = new LinearLayout(this);
         frameRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -718,17 +988,22 @@ public class GameActivity extends NativeActivity {
                 new String[] {"1", "0"},
                 new String[] {"Automático", "Nunca"},
                 new String[] {"Auto", "Never"}, "1", true);
-        if ("1".equals(config.get("NX_REWIND_BUFFER"))) config.put("NX_REWIND_BUFFER", "300");
+        if ("1".equals(config.get("NX_REWIND_BUFFER"))) config.put("NX_REWIND_BUFFER", "600");
         addLiveCycleRow(body, "NX_REWIND_BUFFER",
-                t("Búfer de rebobinado visual", "Visual rewind buffer"),
-                new String[] {"0", "90", "180", "300", "600"},
-                new String[] {"Desactivado", "1.5s (90f)", "3s (180f)", "5s (300f)", "10s (600f)"},
-                new String[] {"Off", "1.5s (90f)", "3s (180f)", "5s (300f)", "10s (600f)"}, "300", true);
+                t("Búfer de Instant Replay", "Instant Replay buffer"),
+                new String[] {"0", "90", "180", "300", "600", "900", "1200"},
+                new String[] {"Desactivado", "1.5s (90f)", "3s (180f)", "5s (300f)", "10s (600f)", "15s (900f)", "20s (1200f)"},
+                new String[] {"Off", "1.5s (90f)", "3s (180f)", "5s (300f)", "10s (600f)", "15s (900f)", "20s (1200f)"}, "600", true);
         addLiveCycleRow(body, "NX_REWIND_QUALITY",
-                t("Calidad del rebobinado", "Visual rewind quality"),
-                new String[] {"2", "1", "0"},
-                new String[] {"Nativa (720p)", "Alta (540p)", "Compacta (288p)"},
-                new String[] {"Native (720p)", "High (540p)", "Compact (288p)"}, "2", true);
+                t("Calidad Instant Replay (YUV)", "Instant Replay quality (YUV)"),
+                new String[] {"3", "2", "1", "0"},
+                new String[] {"Nativa (1080p/720p)", "HD (720p)", "Equilibrada (540p)", "Compacta (360p)"},
+                new String[] {"Full Native (1080p/720p)", "HD (720p)", "Balanced (540p)", "Compact (360p)"}, "3", true);
+        addLiveCycleRow(body, "NX_REPLAY_PAUSE_PROMPT",
+                t("Botón Replay al pausar (+)", "Replay prompt on + pause"),
+                new String[] {"1", "0"},
+                new String[] {"Sí", "No"},
+                new String[] {"On", "Off"}, "1", true);
         addLiveCycleRow(body, "NX_GAMEPAD_LAYOUT",
                 t("Mando físico", "Physical gamepad"),
                 new String[] {"0", "1"},
@@ -818,6 +1093,7 @@ public class GameActivity extends NativeActivity {
         menuPanel = null;
         menuSubtitle = null;
         frameStatusText = null;
+        menuReplayBtn = null;
         pauseToggleBtn = null;
         menuRewBtn = null;
         menuStepBtn = null;
@@ -838,6 +1114,12 @@ public class GameActivity extends NativeActivity {
 
         if (menuSubtitle != null) {
             menuSubtitle.setText(String.format(Locale.US, "Frame #%d · %d%%", frame, spd));
+        }
+        if (menuReplayBtn != null) {
+            float sec = hist / 60.0f;
+            menuReplayBtn.setText(hist > 0
+                    ? String.format(Locale.US, t("🎬 Instant Replay (%.1fs listos)", "🎬 Instant Replay (%.1fs ready)"), sec)
+                    : t("🎬 Instant Replay (sin búfer)", "🎬 Instant Replay (no buffer)"));
         }
         if (pauseToggleBtn != null) {
             pauseToggleBtn.setText(upaused ? t("▶ Quitar pausa", "▶ Unpause") : t("⏸ Pausar cuadro", "⏸ Pause Frame"));

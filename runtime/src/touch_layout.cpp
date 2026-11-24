@@ -193,6 +193,7 @@ GamepadAction parse_gamepad_action(const std::string& tok) {
     if (tok == "PAUSE") return GamepadAction::kFramePause;
     if (tok == "FSTEP" || tok == "STEP") return GamepadAction::kFrameStep;
     if (tok == "FREW" || tok == "REWIND") return GamepadAction::kFrameRewind;
+    if (tok == "REPLAY" || tok == "INSTANT_REPLAY") return GamepadAction::kInstantReplay;
     if (tok == "M1") return GamepadAction::kMacro1;
     if (tok == "M2") return GamepadAction::kMacro2;
     if (tok == "M3") return GamepadAction::kMacro3;
@@ -279,10 +280,102 @@ std::atomic<uint32_t> g_step_audio_renders{0};
 std::atomic<uint32_t> g_step_audio_samples{0};
 std::atomic<int> g_rewind_offset{0};
 std::atomic<int> g_history_count{0};
+std::atomic<uint64_t> g_history_total_seq{0};
+std::atomic<uint32_t> g_history_width{0};
+std::atomic<uint32_t> g_history_height{0};
+std::atomic<bool> g_history_yuv{false};
 std::atomic<uint64_t> g_frame_ctrl_gen{1};
 std::atomic<uint64_t> g_frame_hold_since_ns{0};
 std::atomic<bool> g_paused_redraw{false};
 std::atomic<bool> g_overlay_suppressed{false};
+
+// Instant Replay Studio state (guarded by g_replay_lock; g_replay_active mirrored as atomic for lock-free fast paths).
+std::atomic<bool> g_replay_active{false};
+std::mutex g_replay_lock;
+constexpr int kReplaySpeeds[] = {10, 25, 50, 75, 100, 150, 200};
+constexpr float kReplayZoomPresets[] = {1.0f, 1.75f, 2.5f, 3.75f};
+
+struct ReplayState {
+    bool active = false;
+    bool playing = false;
+    bool reverse = false;
+    bool hud_hidden = false;
+    bool exit_requested = false;
+    double playhead = 0.0;   // 0 (oldest) .. clip_count - 1 (newest)
+    int clip_count = 0;
+    int raw_count = 0;
+    int tail_trim = 0;       // frames skipped at tail (post-pause menu frames)
+    bool trim_active = false;
+    int loop_a = -1;
+    int loop_b = -1;
+    int speed_idx = 4;       // 100%
+    float zoom = 1.0f;
+    float cam_x = 0.5f;
+    float cam_y = 0.5f;
+    float target_zoom = 1.0f;
+    float target_cam_x = 0.5f;
+    float target_cam_y = 0.5f;
+    int cam_rot = 0;         // 0=0°, 1=90° CW, 2=180°, 3=270° CW
+    uint64_t last_tick_ns = 0;
+    int hold_scrub_dir = 0;  // UI hold button (-1 rew, +1 fwd, -2 step-back hold, +2 step-fwd hold)
+    uint64_t ui_step_hold_start_ns = 0, ui_step_last_rep_ns = 0;
+    // Switch controller live state inside Replay Studio
+    uint64_t pad_buttons = 0;
+    float pad_lx = 0.0f, pad_ly = 0.0f;
+    float pad_rx = 0.0f, pad_ry = 0.0f;
+    float pad_lt = 0.0f, pad_rt = 0.0f;
+    uint64_t l_hold_start_ns = 0, l_last_rep_ns = 0;
+    uint64_t r_hold_start_ns = 0, r_last_rep_ns = 0;
+    // Pause bookmark recorded when + (Start) is pressed during battle
+    uint64_t pause_mark_seq = 0;
+    uint64_t pause_mark_ns = 0;
+} g_replay;
+
+void clamp_cam_values(float& z, float& cx, float& cy) {
+    z = std::clamp(z, 1.0f, 5.0f);
+    if (z <= 1.001f) {
+        z = 1.0f;
+        cx = 0.5f;
+        cy = 0.5f;
+        return;
+    }
+    const float half = 0.5f / z;
+    cx = std::clamp(cx, half, 1.0f - half);
+    cy = std::clamp(cy, half, 1.0f - half);
+}
+
+void clamp_replay_camera_locked() {
+    clamp_cam_values(g_replay.zoom, g_replay.cam_x, g_replay.cam_y);
+    clamp_cam_values(g_replay.target_zoom, g_replay.target_cam_x, g_replay.target_cam_y);
+}
+
+void snap_replay_camera_target_locked() {
+    clamp_cam_values(g_replay.zoom, g_replay.cam_x, g_replay.cam_y);
+    g_replay.target_zoom = g_replay.zoom;
+    g_replay.target_cam_x = g_replay.cam_x;
+    g_replay.target_cam_y = g_replay.cam_y;
+}
+
+void clamp_replay_playhead_locked(bool wrap) {
+    if (g_replay.clip_count <= 1) {
+        g_replay.playhead = 0.0;
+        return;
+    }
+    const double lo = (g_replay.loop_a >= 0 && g_replay.loop_b > g_replay.loop_a) ? double(g_replay.loop_a) : 0.0;
+    const double hi = (g_replay.loop_a >= 0 && g_replay.loop_b > g_replay.loop_a)
+                          ? double(std::min(g_replay.loop_b, g_replay.clip_count - 1))
+                          : double(g_replay.clip_count - 1);
+    const double span = hi - lo;
+    if (span <= 0.0) {
+        g_replay.playhead = lo;
+        return;
+    }
+    if (wrap) {
+        if (g_replay.playhead > hi) g_replay.playhead = lo + std::fmod(g_replay.playhead - lo, span + 1.0);
+        else if (g_replay.playhead < lo) g_replay.playhead = hi - std::fmod(lo - g_replay.playhead, span + 1.0);
+    }
+    g_replay.playhead = std::clamp(g_replay.playhead, lo, hi);
+}
 
 std::mutex g_clock_lock;
 bool g_clock_paused = false;
@@ -361,15 +454,17 @@ std::shared_ptr<const TouchSnapshot> build_snapshot() {
     c.frame_ctrl = env_int("NX_FRAME_CTRL", 0) != 0;
     c.frame_step = std::clamp(env_int("NX_FRAME_STEP", 1), 1, 120);
     const char* e_rew = std::getenv("NX_REWIND_BUFFER");
-    // Visual frame-history rewind buffer capacity: 0 = off, 1 = default (300f / 5s), or explicit count (e.g. 90/180/300/600).
-    // Enabled by default on BBTAG (300 frames = 5s); other games default to off unless frame controls are enabled.
+    // Visual frame-history rewind & Instant Replay buffer capacity: 0 = off, 1 = default (300f / 5s),
+    // or explicit count (90 / 180 / 300 / 600 / 900 / 1200 frames, up to 20s with YUV420 compression).
+    // Enabled by default on BBTAG (600 frames = 10s @ YUV420); other games default to off unless frame controls are enabled.
     if (e_rew && *e_rew) {
         int v = std::atoi(e_rew);
-        c.rewind_frames = (v <= 0) ? 0 : (v == 1 ? 300 : std::clamp(v, 30, 600));
+        c.rewind_frames = (v <= 0) ? 0 : (v == 1 ? 300 : std::clamp(v, 30, 1200));
     } else {
-        c.rewind_frames = (c.frame_ctrl || is_bbtag) ? 300 : 0;
+        c.rewind_frames = is_bbtag ? 600 : (c.frame_ctrl ? 300 : 0);
     }
-    c.rewind_quality = std::clamp(env_int("NX_REWIND_QUALITY", 2), 0, 2);
+    c.rewind_quality = std::clamp(env_int("NX_REWIND_QUALITY", 3), 0, 3);
+    c.replay_pause_prompt = env_int("NX_REPLAY_PAUSE_PROMPT", is_bbtag ? 1 : 0) != 0;
 
     const float scale = float(std::clamp(env_int("NX_TOUCH_SIZE", 100), 50, 160)) / 100.0f;
     if (l) {
@@ -451,6 +546,14 @@ std::shared_ptr<const TouchSnapshot> build_snapshot() {
             bool fvis = true;
             layout_entry("FSTEP", fx, fy, fr, fvis);
             if (fvis) c.buttons.push_back({fx, fy, fr * scale, 0, touch_label_str("F+"), TouchKind::kFrameStep, -1});
+        }
+
+        // Optional on-screen Instant Replay launch button (RP): visible if explicitly enabled in NX_TOUCH_LAYOUT.
+        if (is_bbtag && c.rewind_frames > 0) {
+            float rpx = 0.500f, rpy = 0.070f, rpr = 0.042f;
+            bool rpvis = false;
+            layout_entry("REPLAY", rpx, rpy, rpr, rpvis);
+            if (rpvis) c.buttons.push_back({rpx, rpy, rpr * scale, 0, touch_label_str("RP"), TouchKind::kInstantReplay, -1});
         }
     }
 
@@ -607,9 +710,11 @@ int frame_step_count() { return ensure_snapshot()->frame_step; }
 int rewind_buffer_frames() { return ensure_snapshot()->rewind_frames; }
 int rewind_buffer_quality() { return ensure_snapshot()->rewind_quality; }
 bool rewind_buffer_enabled() { return ensure_snapshot()->rewind_frames > 0; }
+bool replay_pause_prompt_enabled() { return ensure_snapshot()->replay_pause_prompt; }
 
 bool frame_paused() {
-    return g_user_paused.load(std::memory_order_acquire) || g_menu_paused.load(std::memory_order_acquire);
+    return g_user_paused.load(std::memory_order_acquire) || g_menu_paused.load(std::memory_order_acquire) ||
+           g_replay_active.load(std::memory_order_acquire);
 }
 
 bool user_frame_paused() { return g_user_paused.load(std::memory_order_acquire); }
@@ -713,11 +818,652 @@ void set_frame_history_count(int n) {
     g_history_count.store(std::max(0, n), std::memory_order_release);
 }
 
+void set_frame_history_info(int count, uint64_t total_seq, uint32_t w, uint32_t h, bool yuv) {
+    g_history_count.store(std::max(0, count), std::memory_order_release);
+    g_history_total_seq.store(total_seq, std::memory_order_release);
+    g_history_width.store(w, std::memory_order_release);
+    g_history_height.store(h, std::memory_order_release);
+    g_history_yuv.store(yuv, std::memory_order_release);
+}
+
 void reset_frame_rewind() {
     if (g_rewind_offset.exchange(0, std::memory_order_acq_rel) != 0) {
         g_paused_redraw.store(true, std::memory_order_release);
         g_frame_ctrl_gen.fetch_add(1, std::memory_order_release);
     }
+}
+
+// ---- Instant Replay Studio implementation ---------------------------------------------------------------------
+
+bool instant_replay_active() { return g_replay_active.load(std::memory_order_acquire); }
+
+void note_game_pause_button_pressed(uint64_t now_ns) {
+    uint64_t seq = g_history_total_seq.load(std::memory_order_acquire);
+    std::lock_guard lk(g_replay_lock);
+    // Step 2 frames before the + press so BBTAG's pause-menu dim/overlay is excluded from the action clip.
+    g_replay.pause_mark_seq = seq > 2 ? (seq - 2) : seq;
+    g_replay.pause_mark_ns = now_ns;
+}
+
+bool replay_pause_bookmark_recent(uint64_t now_ns) {
+    std::lock_guard lk(g_replay_lock);
+    return g_replay.pause_mark_ns > 0 && now_ns >= g_replay.pause_mark_ns &&
+           (now_ns - g_replay.pause_mark_ns) <= 15'000'000'000ull;
+}
+
+bool enter_instant_replay(bool from_pause_prompt) {
+    const int hist = g_history_count.load(std::memory_order_acquire);
+    if (hist <= 0) return false;
+    const uint64_t seq = g_history_total_seq.load(std::memory_order_acquire);
+    const uint64_t now = monotonic_ns();
+    {
+        std::lock_guard lk(g_replay_lock);
+        g_replay.active = true;
+        g_replay.playing = false;
+        g_replay.reverse = false;
+        g_replay.hud_hidden = false;
+        g_replay.exit_requested = false;
+        g_replay.raw_count = hist;
+        g_replay.tail_trim = 0;
+        g_replay.trim_active = false;
+        // If launched after pausing the battle with +, auto-trim the pause-menu frames at the tail.
+        const bool recent_pause =
+            g_replay.pause_mark_ns > 0 && now >= g_replay.pause_mark_ns &&
+            (now - g_replay.pause_mark_ns) <= 15'000'000'000ull && seq > g_replay.pause_mark_seq;
+        if ((from_pause_prompt || recent_pause) && seq > g_replay.pause_mark_seq) {
+            uint64_t diff = seq - g_replay.pause_mark_seq;
+            if (diff > 0 && diff < uint64_t(hist - 15)) {
+                g_replay.tail_trim = int(diff);
+                g_replay.trim_active = true;
+            }
+        }
+        g_replay.clip_count = std::max(1, hist - g_replay.tail_trim);
+        // Start paused 3 seconds (180 frames) before the end of the action clip at 0.25x slow-motion.
+        const int lookback = std::min(180, g_replay.clip_count - 1);
+        g_replay.playhead = double(std::max(0, (g_replay.clip_count - 1) - lookback));
+        g_replay.loop_a = -1;
+        g_replay.loop_b = -1;
+        g_replay.speed_idx = 1;  // 25% (0.25x slow-motion)
+        g_replay.zoom = 1.0f;
+        g_replay.cam_x = 0.5f;
+        g_replay.cam_y = 0.5f;
+        g_replay.target_zoom = 1.0f;
+        g_replay.target_cam_x = 0.5f;
+        g_replay.target_cam_y = 0.5f;
+        g_replay.cam_rot = 0;
+        g_replay.last_tick_ns = now;
+        g_replay.hold_scrub_dir = 0;
+        g_replay.ui_step_hold_start_ns = g_replay.ui_step_last_rep_ns = 0;
+        g_replay.pad_buttons = 0;
+        g_replay.pad_lx = g_replay.pad_ly = g_replay.pad_rx = g_replay.pad_ry = 0.0f;
+        g_replay.pad_lt = g_replay.pad_rt = 0.0f;
+        g_replay.l_hold_start_ns = g_replay.l_last_rep_ns = 0;
+        g_replay.r_hold_start_ns = g_replay.r_last_rep_ns = 0;
+    }
+    g_replay_active.store(true, std::memory_order_release);
+    g_overlay_suppressed.store(true, std::memory_order_release);
+    g_paused_redraw.store(true, std::memory_order_release);
+    g_frame_ctrl_gen.fetch_add(1, std::memory_order_release);
+    g_speed_gen.fetch_add(1, std::memory_order_release);
+    return true;
+}
+
+void exit_instant_replay() {
+    {
+        std::lock_guard lk(g_replay_lock);
+        g_replay.active = false;
+        g_replay.playing = false;
+        g_replay.exit_requested = false;
+        g_replay.zoom = 1.0f;
+        g_replay.cam_x = 0.5f;
+        g_replay.cam_y = 0.5f;
+        g_replay.target_zoom = 1.0f;
+        g_replay.target_cam_x = 0.5f;
+        g_replay.target_cam_y = 0.5f;
+        g_replay.cam_rot = 0;
+        g_replay.hold_scrub_dir = 0;
+        g_replay.ui_step_hold_start_ns = g_replay.ui_step_last_rep_ns = 0;
+        g_replay.pad_buttons = 0;
+        g_replay.pad_lx = g_replay.pad_ly = g_replay.pad_rx = g_replay.pad_ry = 0.0f;
+        g_replay.pad_lt = g_replay.pad_rt = 0.0f;
+    }
+    g_replay_active.store(false, std::memory_order_release);
+    g_overlay_suppressed.store(false, std::memory_order_release);
+    g_paused_redraw.store(true, std::memory_order_release);
+    g_frame_ctrl_gen.fetch_add(1, std::memory_order_release);
+    g_speed_gen.fetch_add(1, std::memory_order_release);
+}
+
+int instant_replay_history_offset() {
+    std::lock_guard lk(g_replay_lock);
+    if (!g_replay.active || g_replay.clip_count <= 0) return 0;
+    int idx = std::clamp(int(std::lround(g_replay.playhead)), 0, g_replay.clip_count - 1);
+    return (g_replay.clip_count - 1 - idx) + g_replay.tail_trim;
+}
+
+void instant_replay_camera(float& zoom, float& cam_x, float& cam_y, int* cam_rot_out) {
+    std::lock_guard lk(g_replay_lock);
+    zoom = g_replay.zoom;
+    cam_x = g_replay.cam_x;
+    cam_y = g_replay.cam_y;
+    if (cam_rot_out) *cam_rot_out = g_replay.cam_rot & 3;
+}
+
+InstantReplayStatus instant_replay_status() {
+    InstantReplayStatus st{};
+    {
+        std::lock_guard lk(g_replay_lock);
+        st.active = g_replay.active;
+        st.playing = g_replay.playing;
+        st.reverse = g_replay.reverse;
+        st.hud_hidden = g_replay.hud_hidden;
+        st.exit_requested = g_replay.exit_requested;
+        st.clip_count = g_replay.clip_count;
+        st.frame_index = g_replay.clip_count > 0
+                             ? std::clamp(int(std::lround(g_replay.playhead)), 0, g_replay.clip_count - 1)
+                             : 0;
+        st.loop_a = g_replay.loop_a;
+        st.loop_b = g_replay.loop_b;
+        st.speed_pct = kReplaySpeeds[std::clamp(g_replay.speed_idx, 0, int(std::size(kReplaySpeeds)) - 1)];
+        st.zoom = g_replay.zoom;
+        st.cam_x = g_replay.cam_x;
+        st.cam_y = g_replay.cam_y;
+        st.cam_rot = g_replay.cam_rot & 3;
+        st.trim_active = g_replay.trim_active;
+    }
+    st.width = g_history_width.load(std::memory_order_acquire);
+    st.height = g_history_height.load(std::memory_order_acquire);
+    st.yuv = g_history_yuv.load(std::memory_order_acquire);
+    return st;
+}
+
+bool consume_instant_replay_exit_request() {
+    std::lock_guard lk(g_replay_lock);
+    if (!g_replay.exit_requested) return false;
+    g_replay.exit_requested = false;
+    return true;
+}
+
+bool tick_instant_replay(uint64_t now_ns) {
+    if (!g_replay_active.load(std::memory_order_acquire)) return false;
+    std::lock_guard lk(g_replay_lock);
+    if (!g_replay.active) return false;
+    double dt = 0.0;
+    if (g_replay.last_tick_ns > 0 && now_ns > g_replay.last_tick_ns) {
+        dt = std::min(0.05, double(now_ns - g_replay.last_tick_ns) * 1e-9);
+    }
+    g_replay.last_tick_ns = now_ns;
+    if (dt <= 0.0) return false;
+
+    bool animating = false;
+    const double speed_mul = double(kReplaySpeeds[std::clamp(g_replay.speed_idx, 0, int(std::size(kReplaySpeeds)) - 1)]) / 100.0;
+
+    // 1. Hold-to-repeat single-frame stepping on L / R shoulder buttons OR UI hold-step buttons.
+    constexpr uint64_t kRepDelayNs = 260'000'000ull;
+    constexpr uint64_t kRepRateNs = 50'000'000ull;
+    if ((g_replay.pad_buttons & kL) && g_replay.l_hold_start_ns > 0 && now_ns >= g_replay.l_hold_start_ns + kRepDelayNs &&
+        now_ns >= g_replay.l_last_rep_ns + kRepRateNs) {
+        g_replay.playing = false;
+        g_replay.playhead -= 1.0;
+        clamp_replay_playhead_locked(false);
+        g_replay.l_last_rep_ns = now_ns;
+        animating = true;
+    }
+    if ((g_replay.pad_buttons & kR) && g_replay.r_hold_start_ns > 0 && now_ns >= g_replay.r_hold_start_ns + kRepDelayNs &&
+        now_ns >= g_replay.r_last_rep_ns + kRepRateNs) {
+        g_replay.playing = false;
+        g_replay.playhead += 1.0;
+        clamp_replay_playhead_locked(false);
+        g_replay.r_last_rep_ns = now_ns;
+        animating = true;
+    }
+    if ((g_replay.hold_scrub_dir == -2 || g_replay.hold_scrub_dir == 2) && g_replay.ui_step_hold_start_ns > 0 &&
+        now_ns >= g_replay.ui_step_hold_start_ns + kRepDelayNs && now_ns >= g_replay.ui_step_last_rep_ns + kRepRateNs) {
+        g_replay.playing = false;
+        g_replay.playhead += (g_replay.hold_scrub_dir > 0 ? 1.0 : -1.0);
+        clamp_replay_playhead_locked(false);
+        g_replay.ui_step_last_rep_ns = now_ns;
+        animating = true;
+    }
+
+    // 2. Smooth analog/digital Rewind (ZL / L2 / UI hold) & Fast-Forward (ZR / R2 / UI hold) & R-Stick X jog.
+    float rew_amt = std::max(g_replay.pad_lt, (g_replay.pad_buttons & kZL) ? 1.0f : 0.0f);
+    float fwd_amt = std::max(g_replay.pad_rt, (g_replay.pad_buttons & kZR) ? 1.0f : 0.0f);
+    if (g_replay.hold_scrub_dir == -1) rew_amt = std::max(rew_amt, 1.0f);
+    if (g_replay.hold_scrub_dir == 1) fwd_amt = std::max(fwd_amt, 1.0f);
+    const float jog_x = std::abs(g_replay.pad_rx) > 0.14f ? g_replay.pad_rx : 0.0f;
+
+    if (rew_amt > 0.08f || fwd_amt > 0.08f) {
+        const double net = double(fwd_amt) - double(rew_amt);
+        const double scrub_fps = 60.0 * (0.25 + 2.25 * std::abs(net)) * (net >= 0.0 ? 1.0 : -1.0);
+        g_replay.playhead += scrub_fps * dt;
+        clamp_replay_playhead_locked(false);
+        animating = true;
+    } else if (jog_x != 0.0f) {
+        const double mag = double(std::abs(jog_x));
+        const double jog_fps = 60.0 * (0.12 + 1.88 * mag * mag) * (jog_x > 0.0f ? 1.0 : -1.0);
+        g_replay.playhead += jog_fps * dt;
+        clamp_replay_playhead_locked(false);
+        animating = true;
+    } else if (g_replay.playing && g_replay.clip_count > 1) {
+        const double dir = g_replay.reverse ? -1.0 : 1.0;
+        g_replay.playhead += dir * 60.0 * speed_mul * dt;
+        clamp_replay_playhead_locked(true);
+        animating = true;
+    }
+
+    // 3. Right Stick Y: smooth exponential camera zoom (1.0x .. 5.0x).
+    if (std::abs(g_replay.pad_ry) > 0.14f) {
+        const float factor = std::exp(g_replay.pad_ry * 1.45f * float(dt));
+        g_replay.zoom *= factor;
+        snap_replay_camera_target_locked();
+        animating = true;
+    }
+
+    // 4. Left Stick X/Y: smooth 2D camera panning (rotated to match current camera rotation!).
+    if (std::abs(g_replay.pad_lx) > 0.12f || std::abs(g_replay.pad_ly) > 0.12f) {
+        if (g_replay.zoom > 1.001f) {
+            const float pan_speed = 0.85f / g_replay.zoom;
+            const float sx = g_replay.pad_lx * pan_speed * float(dt);
+            const float sy = -g_replay.pad_ly * pan_speed * float(dt);
+            const int rot = g_replay.cam_rot & 3;
+            const float dx = (rot == 0) ? sx : (rot == 1) ? sy : (rot == 2) ? -sx : -sy;
+            const float dy = (rot == 0) ? sy : (rot == 1) ? -sx : (rot == 2) ? -sy : sx;
+            g_replay.cam_x += dx;
+            g_replay.cam_y += dy;
+            snap_replay_camera_target_locked();
+            animating = true;
+        }
+    }
+
+    // 5. Smooth exponential glide toward target_zoom/target_cam (for double-tap, presets, zoom +/-, reset).
+    const float dz = g_replay.target_zoom - g_replay.zoom;
+    const float dx = g_replay.target_cam_x - g_replay.cam_x;
+    const float dy = g_replay.target_cam_y - g_replay.cam_y;
+    if (std::abs(dz) > 0.002f || std::abs(dx) > 0.0005f || std::abs(dy) > 0.0005f) {
+        const float alpha = 1.0f - std::exp(-16.0f * float(dt));
+        g_replay.zoom += dz * alpha;
+        g_replay.cam_x += dx * alpha;
+        g_replay.cam_y += dy * alpha;
+        if (std::abs(g_replay.target_zoom - g_replay.zoom) <= 0.002f &&
+            std::abs(g_replay.target_cam_x - g_replay.cam_x) <= 0.0005f &&
+            std::abs(g_replay.target_cam_y - g_replay.cam_y) <= 0.0005f) {
+            g_replay.zoom = g_replay.target_zoom;
+            g_replay.cam_x = g_replay.target_cam_x;
+            g_replay.cam_y = g_replay.target_cam_y;
+        }
+        clamp_replay_camera_locked();
+        animating = true;
+    }
+
+    return animating;
+}
+
+void replay_toggle_play() {
+    std::lock_guard lk(g_replay_lock);
+    if (!g_replay.active) return;
+    g_replay.playing = !g_replay.playing;
+    g_paused_redraw.store(true, std::memory_order_release);
+}
+
+void replay_set_playing(bool playing) {
+    std::lock_guard lk(g_replay_lock);
+    if (!g_replay.active) return;
+    g_replay.playing = playing;
+    g_paused_redraw.store(true, std::memory_order_release);
+}
+
+void replay_toggle_reverse() {
+    std::lock_guard lk(g_replay_lock);
+    if (!g_replay.active) return;
+    g_replay.reverse = !g_replay.reverse;
+    g_replay.playing = true;
+    g_paused_redraw.store(true, std::memory_order_release);
+}
+
+void replay_step_frames(int delta) {
+    std::lock_guard lk(g_replay_lock);
+    if (!g_replay.active || g_replay.clip_count <= 0) return;
+    g_replay.playing = false;
+    g_replay.playhead = std::floor(g_replay.playhead + 0.5) + double(delta);
+    clamp_replay_playhead_locked(false);
+    g_paused_redraw.store(true, std::memory_order_release);
+}
+
+void replay_scrub_to(int frame_index) {
+    std::lock_guard lk(g_replay_lock);
+    if (!g_replay.active || g_replay.clip_count <= 0) return;
+    g_replay.playhead = double(std::clamp(frame_index, 0, g_replay.clip_count - 1));
+    g_paused_redraw.store(true, std::memory_order_release);
+}
+
+void replay_set_speed_pct(int pct) {
+    std::lock_guard lk(g_replay_lock);
+    if (!g_replay.active) return;
+    int best = 4;
+    int best_d = 9999;
+    for (int i = 0; i < int(std::size(kReplaySpeeds)); i++) {
+        int d = std::abs(kReplaySpeeds[i] - pct);
+        if (d < best_d) best_d = d, best = i;
+    }
+    g_replay.speed_idx = best;
+    g_paused_redraw.store(true, std::memory_order_release);
+}
+
+void replay_cycle_speed(int dir) {
+    std::lock_guard lk(g_replay_lock);
+    if (!g_replay.active) return;
+    const int n = int(std::size(kReplaySpeeds));
+    g_replay.speed_idx = std::clamp(g_replay.speed_idx + (dir >= 0 ? 1 : -1), 0, n - 1);
+    g_paused_redraw.store(true, std::memory_order_release);
+}
+
+void replay_toggle_ab_loop() {
+    std::lock_guard lk(g_replay_lock);
+    if (!g_replay.active || g_replay.clip_count <= 1) return;
+    const int cur = std::clamp(int(std::lround(g_replay.playhead)), 0, g_replay.clip_count - 1);
+    if (g_replay.loop_a < 0) {
+        g_replay.loop_a = cur;
+        g_replay.loop_b = -1;
+    } else if (g_replay.loop_b < 0) {
+        if (cur == g_replay.loop_a) {
+            g_replay.loop_a = -1;
+            g_replay.loop_b = -1;
+        } else {
+            int a = std::min(g_replay.loop_a, cur);
+            int b = std::max(g_replay.loop_a, cur);
+            g_replay.loop_a = a;
+            g_replay.loop_b = b;
+            g_replay.playhead = double(a);
+            g_replay.playing = true;
+        }
+    } else {
+        g_replay.loop_a = -1;
+        g_replay.loop_b = -1;
+    }
+    g_paused_redraw.store(true, std::memory_order_release);
+}
+
+void replay_clear_ab_loop() {
+    std::lock_guard lk(g_replay_lock);
+    g_replay.loop_a = -1;
+    g_replay.loop_b = -1;
+    g_paused_redraw.store(true, std::memory_order_release);
+}
+
+void replay_jump_start() {
+    std::lock_guard lk(g_replay_lock);
+    if (!g_replay.active) return;
+    g_replay.playhead = (g_replay.loop_a >= 0) ? double(g_replay.loop_a) : 0.0;
+    g_paused_redraw.store(true, std::memory_order_release);
+}
+
+void replay_toggle_trim() {
+    std::lock_guard lk(g_replay_lock);
+    if (!g_replay.active || g_replay.raw_count <= 0) return;
+    if (g_replay.trim_active) {
+        g_replay.trim_active = false;
+        g_replay.tail_trim = 0;
+        g_replay.clip_count = g_replay.raw_count;
+    } else {
+        const uint64_t seq = g_history_total_seq.load(std::memory_order_acquire);
+        if (seq > g_replay.pause_mark_seq) {
+            uint64_t diff = seq - g_replay.pause_mark_seq;
+            if (diff > 0 && diff < uint64_t(g_replay.raw_count - 15)) {
+                g_replay.tail_trim = int(diff);
+                g_replay.trim_active = true;
+                g_replay.clip_count = std::max(1, g_replay.raw_count - g_replay.tail_trim);
+                if (g_replay.loop_b >= g_replay.clip_count) g_replay.loop_b = -1;
+                if (g_replay.loop_a >= g_replay.clip_count) g_replay.loop_a = -1;
+            }
+        }
+    }
+    clamp_replay_playhead_locked(false);
+    g_paused_redraw.store(true, std::memory_order_release);
+}
+
+void replay_set_camera(float zoom, float cam_x, float cam_y) {
+    std::lock_guard lk(g_replay_lock);
+    if (!g_replay.active) return;
+    g_replay.zoom = zoom;
+    g_replay.cam_x = cam_x;
+    g_replay.cam_y = cam_y;
+    snap_replay_camera_target_locked();
+    g_paused_redraw.store(true, std::memory_order_release);
+}
+
+void replay_pan_by(float dx_norm, float dy_norm) {
+    std::lock_guard lk(g_replay_lock);
+    if (!g_replay.active || g_replay.zoom <= 1.001f) return;
+    const int rot = g_replay.cam_rot & 3;
+    const float du = (rot == 0) ? dx_norm : (rot == 1) ? dy_norm : (rot == 2) ? -dx_norm : -dy_norm;
+    const float dv = (rot == 0) ? dy_norm : (rot == 1) ? -dx_norm : (rot == 2) ? -dy_norm : dx_norm;
+    g_replay.cam_x += du / g_replay.zoom;
+    g_replay.cam_y += dv / g_replay.zoom;
+    snap_replay_camera_target_locked();
+    g_paused_redraw.store(true, std::memory_order_release);
+}
+
+void replay_zoom_by(float factor, float focus_x, float focus_y) {
+    std::lock_guard lk(g_replay_lock);
+    if (!g_replay.active || factor <= 0.0f) return;
+    const float fx_in = std::clamp(focus_x, 0.0f, 1.0f);
+    const float fy_in = std::clamp(focus_y, 0.0f, 1.0f);
+    const int rot = g_replay.cam_rot & 3;
+    const float fx = (rot == 0) ? fx_in : (rot == 1) ? fy_in : (rot == 2) ? (1.0f - fx_in) : (1.0f - fy_in);
+    const float fy = (rot == 0) ? fy_in : (rot == 1) ? (1.0f - fx_in) : (rot == 2) ? (1.0f - fy_in) : fx_in;
+    const bool smooth_jump = (factor > 1.18f || factor < 0.85f);
+    if (smooth_jump) {
+        // Button tap or double-tap zoom: glide smoothly toward the new zoom & focal center!
+        const float old_z = g_replay.target_zoom;
+        const float new_z = std::clamp(old_z * factor, 1.0f, 5.0f);
+        if (std::abs(new_z - old_z) < 0.0005f) return;
+        const float world_x = g_replay.target_cam_x + (fx - 0.5f) / old_z;
+        const float world_y = g_replay.target_cam_y + (fy - 0.5f) / old_z;
+        g_replay.target_zoom = new_z;
+        g_replay.target_cam_x = world_x - (fx - 0.5f) / new_z;
+        g_replay.target_cam_y = world_y - (fy - 0.5f) / new_z;
+        clamp_replay_camera_locked();
+    } else {
+        // Live 2-finger pinch: immediate 1:1 tracking with zero latency!
+        const float old_z = g_replay.zoom;
+        const float new_z = std::clamp(old_z * factor, 1.0f, 5.0f);
+        if (std::abs(new_z - old_z) < 0.0005f) return;
+        const float world_x = g_replay.cam_x + (fx - 0.5f) / old_z;
+        const float world_y = g_replay.cam_y + (fy - 0.5f) / old_z;
+        g_replay.zoom = new_z;
+        g_replay.cam_x = world_x - (fx - 0.5f) / new_z;
+        g_replay.cam_y = world_y - (fy - 0.5f) / new_z;
+        snap_replay_camera_target_locked();
+    }
+    g_paused_redraw.store(true, std::memory_order_release);
+}
+
+void replay_reset_camera() {
+    std::lock_guard lk(g_replay_lock);
+    if (!g_replay.active) return;
+    g_replay.target_zoom = 1.0f;
+    g_replay.target_cam_x = 0.5f;
+    g_replay.target_cam_y = 0.5f;
+    g_replay.cam_rot = 0;
+    g_paused_redraw.store(true, std::memory_order_release);
+}
+
+void replay_rotate_camera(int quarter_turns_cw) {
+    std::lock_guard lk(g_replay_lock);
+    if (!g_replay.active) return;
+    g_replay.cam_rot = (g_replay.cam_rot + quarter_turns_cw) & 3;
+    g_paused_redraw.store(true, std::memory_order_release);
+}
+
+void replay_set_camera_rot(int quarter_turns_cw) {
+    std::lock_guard lk(g_replay_lock);
+    if (!g_replay.active) return;
+    g_replay.cam_rot = quarter_turns_cw & 3;
+    g_paused_redraw.store(true, std::memory_order_release);
+}
+
+void replay_cycle_zoom_preset() {
+    std::lock_guard lk(g_replay_lock);
+    if (!g_replay.active) return;
+    float next = kReplayZoomPresets[0];
+    for (float preset : kReplayZoomPresets) {
+        if (preset > g_replay.target_zoom + 0.15f) {
+            next = preset;
+            break;
+        }
+    }
+    g_replay.target_zoom = next;
+    clamp_replay_camera_locked();
+    g_paused_redraw.store(true, std::memory_order_release);
+}
+
+void replay_toggle_hud() {
+    std::lock_guard lk(g_replay_lock);
+    if (!g_replay.active) return;
+    g_replay.hud_hidden = !g_replay.hud_hidden;
+    g_paused_redraw.store(true, std::memory_order_release);
+}
+
+void replay_set_hud_hidden(bool hidden) {
+    std::lock_guard lk(g_replay_lock);
+    if (!g_replay.active) return;
+    g_replay.hud_hidden = hidden;
+    g_paused_redraw.store(true, std::memory_order_release);
+}
+
+void replay_set_hold_scrub(int dir) {
+    std::lock_guard lk(g_replay_lock);
+    g_replay.hold_scrub_dir = dir;
+    if (dir == -2 || dir == 2) {
+        const uint64_t now = monotonic_ns();
+        g_replay.playing = false;
+        g_replay.playhead = std::floor(g_replay.playhead + 0.5) + (dir > 0 ? 1.0 : -1.0);
+        clamp_replay_playhead_locked(false);
+        g_replay.ui_step_hold_start_ns = now;
+        g_replay.ui_step_last_rep_ns = now;
+        g_paused_redraw.store(true, std::memory_order_release);
+    } else {
+        g_replay.ui_step_hold_start_ns = 0;
+        g_replay.ui_step_last_rep_ns = 0;
+        if (dir != 0) g_paused_redraw.store(true, std::memory_order_release);
+    }
+}
+
+void replay_update_pad(uint64_t buttons, float lx, float ly, float rx, float ry, float lt, float rt, uint64_t now_ns) {
+    std::lock_guard lk(g_replay_lock);
+    if (!g_replay.active) return;
+    const uint64_t prev = g_replay.pad_buttons;
+    const uint64_t rising = buttons & ~prev;
+    g_replay.pad_buttons = buttons;
+    g_replay.pad_lx = std::clamp(lx, -1.0f, 1.0f);
+    g_replay.pad_ly = std::clamp(ly, -1.0f, 1.0f);
+    g_replay.pad_rx = std::clamp(rx, -1.0f, 1.0f);
+    g_replay.pad_ry = std::clamp(ry, -1.0f, 1.0f);
+    g_replay.pad_lt = std::clamp(lt, 0.0f, 1.0f);
+    g_replay.pad_rt = std::clamp(rt, 0.0f, 1.0f);
+
+    bool changed = false;
+    if (rising & kA) {
+        g_replay.playing = !g_replay.playing;
+        changed = true;
+    }
+    if (rising & kB) {
+        g_replay.exit_requested = true;
+        changed = true;
+    }
+    if (rising & kY) {
+        g_replay.reverse = !g_replay.reverse;
+        g_replay.playing = true;
+        changed = true;
+    }
+    if (rising & kX) {
+        if (g_replay.clip_count > 1) {
+            const int cur = std::clamp(int(std::lround(g_replay.playhead)), 0, g_replay.clip_count - 1);
+            if (g_replay.loop_a < 0) {
+                g_replay.loop_a = cur;
+                g_replay.loop_b = -1;
+            } else if (g_replay.loop_b < 0) {
+                if (cur == g_replay.loop_a) {
+                    g_replay.loop_a = g_replay.loop_b = -1;
+                } else {
+                    g_replay.loop_b = std::max(g_replay.loop_a, cur);
+                    g_replay.loop_a = std::min(g_replay.loop_a, cur);
+                    g_replay.playhead = double(g_replay.loop_a);
+                    g_replay.playing = true;
+                }
+            } else {
+                g_replay.loop_a = g_replay.loop_b = -1;
+            }
+            changed = true;
+        }
+    }
+    if (rising & kL) {
+        g_replay.playing = false;
+        g_replay.playhead = std::floor(g_replay.playhead + 0.5) - 1.0;
+        clamp_replay_playhead_locked(false);
+        g_replay.l_hold_start_ns = now_ns;
+        g_replay.l_last_rep_ns = now_ns;
+        changed = true;
+    } else if (!(buttons & kL)) {
+        g_replay.l_hold_start_ns = 0;
+    }
+    if (rising & kR) {
+        g_replay.playing = false;
+        g_replay.playhead = std::floor(g_replay.playhead + 0.5) + 1.0;
+        clamp_replay_playhead_locked(false);
+        g_replay.r_hold_start_ns = now_ns;
+        g_replay.r_last_rep_ns = now_ns;
+        changed = true;
+    } else if (!(buttons & kR)) {
+        g_replay.r_hold_start_ns = 0;
+    }
+    if (rising & kUp) {
+        g_replay.speed_idx = std::min(int(std::size(kReplaySpeeds)) - 1, g_replay.speed_idx + 1);
+        changed = true;
+    }
+    if (rising & kDown) {
+        g_replay.speed_idx = std::max(0, g_replay.speed_idx - 1);
+        changed = true;
+    }
+    if (rising & kLeft) {
+        g_replay.playhead -= 30.0;
+        clamp_replay_playhead_locked(false);
+        changed = true;
+    }
+    if (rising & kRight) {
+        g_replay.playhead += 30.0;
+        clamp_replay_playhead_locked(false);
+        changed = true;
+    }
+    if (rising & kStickL) {
+        g_replay.target_zoom = 1.0f;
+        g_replay.target_cam_x = 0.5f;
+        g_replay.target_cam_y = 0.5f;
+        g_replay.cam_rot = 0;
+        changed = true;
+    }
+    if (rising & kStickR) {
+        float next = kReplayZoomPresets[0];
+        for (float preset : kReplayZoomPresets) {
+            if (preset > g_replay.target_zoom + 0.15f) {
+                next = preset;
+                break;
+            }
+        }
+        g_replay.target_zoom = next;
+        clamp_replay_camera_locked();
+        changed = true;
+    }
+    if (rising & kMinus) {
+        g_replay.hud_hidden = !g_replay.hud_hidden;
+        changed = true;
+    }
+    if (rising & kPlus) {
+        g_replay.playhead = (g_replay.loop_a >= 0) ? double(g_replay.loop_a) : 0.0;
+        changed = true;
+    }
+    if (changed) g_paused_redraw.store(true, std::memory_order_release);
 }
 
 uint32_t consume_frame_step() {

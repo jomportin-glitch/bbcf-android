@@ -68,6 +68,11 @@ size_t g_pad_extra_count = 0;
 uint32_t g_pad_bind_active = 0;        // bitmask of active TouchSnapshot::gamepad_binds entries
 uint64_t g_pad_suppressed = 0;         // P1 bits consumed by active hotkey/macro bindings
 uint64_t g_pad_macro_btns = 0;         // held BTN macro outputs triggered by physical gamepad bindings
+// Dedicated isolated Switch controller state while Instant Replay Studio is active (never leaks to BBTAG).
+uint64_t g_replay_pad_keys = 0;
+uint64_t g_replay_pad_axes = 0;
+float g_replay_lx = 0.0f, g_replay_ly = 0.0f, g_replay_rx = 0.0f, g_replay_ry = 0.0f;
+float g_replay_lt = 0.0f, g_replay_rt = 0.0f;
 JavaVM* g_vm = nullptr;
 jclass g_input_dev_cls = nullptr;
 jmethodID g_get_dev_mid = nullptr;
@@ -150,7 +155,8 @@ enum class TouchRole : uint8_t {
     kSlowMo,
     kFramePause,
     kFrameStep,
-    kFrameRewind
+    kFrameRewind,
+    kInstantReplay
 };
 struct Touch {
     int32_t id;
@@ -251,6 +257,7 @@ void update_gamepad_binds(const TouchSnapshot& snap, uint64_t cur_frame) {
     size_t consumed_extra_n = 0;
     uint64_t macro_btns = 0;
     bool open_menu = false;
+    bool open_replay = false;
     auto extra_is_consumed = [&](int32_t kc) {
         for (size_t k = 0; k < consumed_extra_n; k++) {
             if (consumed_extra[k] == kc) return true;
@@ -295,6 +302,9 @@ void update_gamepad_binds(const TouchSnapshot& snap, uint64_t cur_frame) {
                     request_frame_rewind();
                     begin_frame_hold(monotonic_ns());
                     break;
+                case GamepadAction::kInstantReplay:
+                    open_replay = true;
+                    break;
                 case GamepadAction::kMacro1:
                 case GamepadAction::kMacro2:
                 case GamepadAction::kMacro3:
@@ -330,7 +340,7 @@ void update_gamepad_binds(const TouchSnapshot& snap, uint64_t cur_frame) {
     g_pad_bind_active = next_active;
     g_pad_suppressed = consumed;
     g_pad_macro_btns = macro_btns;
-    if (open_menu) {
+    if (open_menu || open_replay) {
         g_pad_key_btns[0] = 0;
         g_pad_axis_btns[0] = 0;
         g_pads[0].buttons = 0;
@@ -340,7 +350,8 @@ void update_gamepad_binds(const TouchSnapshot& snap, uint64_t cur_frame) {
         g_pad_bind_active = 0;
         g_pad_suppressed = 0;
         g_pad_macro_btns = 0;
-        notify_open_menu();
+        if (open_replay) notify_open_replay();
+        else notify_open_menu();
     }
 }
 
@@ -467,6 +478,15 @@ int32_t on_input(android_app* app, AInputEvent* e) {
         auto snap = touch_snapshot();
         const int32_t kc = AKeyEvent_getKeyCode(e);
         const int32_t action = AKeyEvent_getAction(e);
+        if (instant_replay_active()) {
+            uint64_t rb = key_to_button(kc, false);
+            if (!rb) return 0;
+            if (action == AKEY_EVENT_ACTION_DOWN) g_replay_pad_keys |= (rb & ~kPadVirtualMask);
+            else if (action == AKEY_EVENT_ACTION_UP) g_replay_pad_keys &= ~(rb & ~kPadVirtualMask);
+            replay_update_pad(g_replay_pad_keys | g_replay_pad_axes, g_replay_lx, g_replay_ly, g_replay_rx, g_replay_ry,
+                              g_replay_lt, g_replay_rt, monotonic_ns());
+            return 1;
+        }
         uint64_t b = key_to_button(kc, snap->pad_mode_bound);
         const bool is_extra = snap->has_extra_key(kc);
         if (!b && !is_extra) return 0;
@@ -500,6 +520,8 @@ int32_t on_input(android_app* app, AInputEvent* e) {
             return 0;
         }
         g_gamepad = true;
+        const bool plus_rising = (slot == 0 && action == AKEY_EVENT_ACTION_DOWN && (b & kPlus) != 0 &&
+                                  (g_pad0_key_raw & kPlus) == 0);
         if (action == AKEY_EVENT_ACTION_DOWN) {
             if ((b & kPadVirtualMask) == 0) g_pad_key_btns[slot] |= b;
             if (slot == 0) g_pad0_key_raw |= b;
@@ -511,6 +533,11 @@ int32_t on_input(android_app* app, AInputEvent* e) {
         if (slot == 0) {
             g_pad0_raw = g_pad0_key_raw | g_pad_axis_btns[0];
             update_gamepad_binds(*snap, nx::g_frame.load(std::memory_order_relaxed));
+            if (plus_rising && (g_pad_suppressed & kPlus) == 0 && snap->replay_pause_prompt &&
+                frame_history_count() > 15 && !menu_paused() && !user_frame_paused()) {
+                note_game_pause_button_pressed(monotonic_ns());
+                notify_pause_prompt();
+            }
         } else if (is_extra) {
             update_gamepad_binds(*snap, nx::g_frame.load(std::memory_order_relaxed));
         }
@@ -518,6 +545,41 @@ int32_t on_input(android_app* app, AInputEvent* e) {
     }
     if (type != AINPUT_EVENT_TYPE_MOTION) return 0;
     if ((src & AINPUT_SOURCE_JOYSTICK) == AINPUT_SOURCE_JOYSTICK) {
+        if (instant_replay_active()) {
+            auto norm_stick = [&](int32_t ax, int32_t ay, float& ox, float& oy) {
+                float x = AMotionEvent_getAxisValue(e, ax, 0);
+                float y = -AMotionEvent_getAxisValue(e, ay, 0);
+                float mag = std::hypot(x, y);
+                if (mag <= 0.12f) { ox = 0.0f; oy = 0.0f; return; }
+                float sc = std::min(1.0f, (mag - 0.12f) / 0.83f) / mag;
+                ox = std::clamp(x * sc, -1.0f, 1.0f);
+                oy = std::clamp(y * sc, -1.0f, 1.0f);
+            };
+            norm_stick(AMOTION_EVENT_AXIS_X, AMOTION_EVENT_AXIS_Y, g_replay_lx, g_replay_ly);
+            norm_stick(AMOTION_EVENT_AXIS_Z, AMOTION_EVENT_AXIS_RZ, g_replay_rx, g_replay_ry);
+            if (g_replay_rx == 0.0f && g_replay_ry == 0.0f) {
+                norm_stick(AMOTION_EVENT_AXIS_RX, AMOTION_EVENT_AXIS_RY, g_replay_rx, g_replay_ry);
+            }
+            float hx = AMotionEvent_getAxisValue(e, AMOTION_EVENT_AXIS_HAT_X, 0);
+            float hy = AMotionEvent_getAxisValue(e, AMOTION_EVENT_AXIS_HAT_Y, 0);
+            float lt = std::max(AMotionEvent_getAxisValue(e, AMOTION_EVENT_AXIS_LTRIGGER, 0),
+                                AMotionEvent_getAxisValue(e, AMOTION_EVENT_AXIS_BRAKE, 0));
+            float rt = std::max(AMotionEvent_getAxisValue(e, AMOTION_EVENT_AXIS_RTRIGGER, 0),
+                                AMotionEvent_getAxisValue(e, AMOTION_EVENT_AXIS_GAS, 0));
+            g_replay_lt = std::clamp(lt, 0.0f, 1.0f);
+            g_replay_rt = std::clamp(rt, 0.0f, 1.0f);
+            uint64_t ab = 0;
+            if (hx < -0.50f) ab |= kLeft;
+            if (hx > 0.50f) ab |= kRight;
+            if (hy < -0.50f) ab |= kUp;
+            if (hy > 0.50f) ab |= kDown;
+            if (g_replay_lt > 0.50f) ab |= kZL;
+            if (g_replay_rt > 0.50f) ab |= kZR;
+            g_replay_pad_axes = ab;
+            replay_update_pad(g_replay_pad_keys | g_replay_pad_axes, g_replay_lx, g_replay_ly, g_replay_rx, g_replay_ry,
+                              g_replay_lt, g_replay_rt, monotonic_ns());
+            return 1;
+        }
         // Radial 2D deadzone so circular physical sticks still reach 100% magnitude on diagonals.
         auto stick_axes = [&](int32_t ax, int32_t ay, int32_t& out_x, int32_t& out_y) {
             float x = AMotionEvent_getAxisValue(e, ax, 0);
@@ -576,6 +638,7 @@ int32_t on_input(android_app* app, AInputEvent* e) {
         return 1;
     }
     if ((src & AINPUT_SOURCE_TOUCHSCREEN) != AINPUT_SOURCE_TOUCHSCREEN) return 0;
+    if (instant_replay_active()) return 1;
     auto snap = touch_snapshot();
     int32_t action = AMotionEvent_getAction(e);
     int32_t kind = action & AMOTION_EVENT_ACTION_MASK;
@@ -624,6 +687,8 @@ int32_t on_input(android_app* app, AInputEvent* e) {
                     request_frame_rewind();
                     begin_frame_hold(now);
                     g_touches.push_back({pid, x, y, x, y, TouchRole::kFrameRewind, 0, hit_idx, now, cur_frame, false, x, y});
+                } else if (tb.kind == TouchKind::kInstantReplay) {
+                    g_touches.push_back({pid, x, y, x, y, TouchRole::kInstantReplay, 0, hit_idx, now, cur_frame, false, x, y});
                 } else if (tb.kind == TouchKind::kMotion) {
                     g_active_motion = {tb.macro_index, 0, cur_frame, pid, true};
                     g_touches.push_back({pid, x, y, x, y, TouchRole::kMotion, 0, hit_idx, now, cur_frame, false, x, y});
@@ -636,6 +701,11 @@ int32_t on_input(android_app* app, AInputEvent* e) {
                         g_latched.erase(std::remove_if(g_latched.begin(), g_latched.end(),
                                                        [&](const Latch& l) { return (l.button & tb.button) != 0; }),
                                         g_latched.end());
+                        if ((tb.button & kPlus) != 0 && snap->replay_pause_prompt && frame_history_count() > 15 &&
+                            !menu_paused() && !user_frame_paused()) {
+                            note_game_pause_button_pressed(now);
+                            notify_pause_prompt();
+                        }
                     }
                     g_touches.push_back({pid, x, y, x, y, TouchRole::kButton, tb.button, hit_idx, now, cur_frame, false, x, y});
                 }
@@ -686,16 +756,26 @@ int32_t on_input(android_app* app, AInputEvent* e) {
         const bool all = kind == AMOTION_EVENT_ACTION_UP || kind == AMOTION_EVENT_ACTION_CANCEL;
         bool had_slowmo = false;
         bool had_frame_hold = false;
+        bool open_replay = false;
         g_touches.erase(std::remove_if(g_touches.begin(), g_touches.end(),
                                        [&](const Touch& t) {
                                            if (!all && t.id != id) return false;
                                            if (t.role == TouchRole::kSlowMo) had_slowmo = true;
                                            if (t.role == TouchRole::kFrameStep || t.role == TouchRole::kFrameRewind)
                                                had_frame_hold = true;
+                                           if (t.role == TouchRole::kInstantReplay && kind != AMOTION_EVENT_ACTION_CANCEL)
+                                               open_replay = true;
                                            release_touch(t, now, cur_frame);
                                            return true;
                                        }),
                         g_touches.end());
+        if (open_replay) {
+            g_touches.clear();
+            g_latched.clear();
+            g_active_motion = {};
+            notify_open_replay();
+            return 1;
+        }
         if (had_frame_hold) {
             bool still_held = false;
             for (const auto& t : g_touches)
@@ -807,6 +887,10 @@ void clear_touch_state() {
     g_pad_bind_active = 0;
     g_pad_suppressed = 0;
     g_pad_macro_btns = 0;
+    g_replay_pad_keys = 0;
+    g_replay_pad_axes = 0;
+    g_replay_lx = g_replay_ly = g_replay_rx = g_replay_ry = 0.0f;
+    g_replay_lt = g_replay_rt = 0.0f;
 }
 
 bool headless() {  // NX_HEADLESS (platform.h)

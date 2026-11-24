@@ -33,9 +33,10 @@ enum class TouchKind : uint8_t {
     kDpad = 1,         // D-pad directional button (part of unified 8-way sliding D-pad)
     kMotion = 2,       // frame-stepped fighting-game command input macro
     kSlowMo = 3,       // slow-motion toggle / hold / cycle button
-    kFramePause = 4,   // pause / resume frame button
-    kFrameStep = 5,    // frame-by-frame forward (+1) button
-    kFrameRewind = 6,  // visual frame history rewind (-1) button
+    kFramePause = 4,     // pause / resume frame button
+    kFrameStep = 5,      // frame-by-frame forward (+1) button
+    kFrameRewind = 6,    // visual frame history rewind (-1) button
+    kInstantReplay = 7,  // launch Instant Replay Studio button
 };
 
 struct TouchButton {
@@ -79,6 +80,7 @@ enum class GamepadAction : uint8_t {
     kMacro4 = 9,
     kMacro5 = 10,
     kMacro6 = 11,
+    kInstantReplay = 12,
 };
 
 struct GamepadBind {
@@ -113,7 +115,8 @@ struct TouchSnapshot {
     bool frame_ctrl = false;
     int frame_step = 1;
     int rewind_frames = 0;
-    int rewind_quality = 2;  // 0 = Compact (512x288), 1 = High (960x540), 2 = Native (1280x720)
+    int rewind_quality = 3;  // 0 = 360p, 1 = 540p, 2 = 720p, 3 = Full Native (up to 1080p) YUV420
+    bool replay_pause_prompt = true;  // show floating Instant Replay prompt when + (Start) is pressed
     std::vector<TouchButton> buttons;
     std::vector<MotionMacro> motions;
     MacroSlot macro_slots[6]{};
@@ -180,10 +183,11 @@ uint64_t game_speed_gen();  // incremented on every speed change so sleeping pac
 // Frame pause, frame-by-frame forward, and visual frame-history rewind controls.
 bool frame_controls_enabled();
 int frame_step_count();      // frames stepped per F+ / F- press (NX_FRAME_STEP, 1..120, default 1)
-int rewind_buffer_frames();  // 0 = off, else ring capacity (e.g. 90, 180, 300, 600)
-int rewind_buffer_quality(); // 0 = Compact (512x288), 1 = High (960x540), 2 = Native (1280x720)
+int rewind_buffer_frames();  // 0 = off, else ring capacity (e.g. 90, 180, 300, 600, 900, 1200)
+int rewind_buffer_quality(); // 0 = 360p, 1 = 540p, 2 = 720p, 3 = Full Native (up to 1080p) YUV420
 bool rewind_buffer_enabled();
-bool frame_paused();       // true while user-paused OR in-game menu/editor is open
+bool replay_pause_prompt_enabled();
+bool frame_paused();       // true while user-paused OR in-game menu/editor OR Instant Replay is open
 bool user_frame_paused();
 void set_user_frame_paused(bool paused);
 bool menu_paused();
@@ -196,7 +200,67 @@ bool poll_frame_hold_resume(uint64_t now_ns);
 int frame_rewind_offset();
 int frame_history_count();
 void set_frame_history_count(int n);
+void set_frame_history_info(int count, uint64_t total_seq, uint32_t w, uint32_t h, bool yuv);
 void reset_frame_rewind();
+
+// ---- Instant Replay Studio (full-resolution YUV420 playback, slow-mo, rewind/forward, A-B loop, 2D camera zoom & pan) ----
+struct InstantReplayStatus {
+    bool active = false;
+    bool playing = false;
+    bool reverse = false;
+    bool hud_hidden = false;
+    bool exit_requested = false;
+    int frame_index = 0;      // 0 (oldest) .. clip_count - 1 (newest)
+    int clip_count = 0;       // total frames in current replay clip
+    int loop_a = -1;          // -1 = unset
+    int loop_b = -1;          // -1 = unset
+    int speed_pct = 100;      // 10, 25, 50, 75, 100, 150, 200
+    float zoom = 1.0f;        // 1.0 .. 5.0
+    float cam_x = 0.5f;       // normalized [0..1] viewport center X
+    float cam_y = 0.5f;       // normalized [0..1] viewport center Y
+    int cam_rot = 0;          // 0=0°, 1=90° CW, 2=180°, 3=270° CW
+    uint32_t width = 0;       // captured history width (e.g. 1920 or 1280)
+    uint32_t height = 0;      // captured history height (e.g. 1080 or 720)
+    bool yuv = false;
+    bool trim_active = false; // true when post-pause frames were auto-trimmed
+};
+
+bool instant_replay_active();
+bool enter_instant_replay(bool from_pause_prompt = false);
+void exit_instant_replay();
+bool tick_instant_replay(uint64_t now_ns);  // called from pause redraw loop; returns true if animating
+int instant_replay_history_offset();        // >= 0 offset from newest captured frame
+void instant_replay_camera(float& zoom, float& cam_x, float& cam_y, int* cam_rot_out = nullptr);
+InstantReplayStatus instant_replay_status();
+bool consume_instant_replay_exit_request();
+void note_game_pause_button_pressed(uint64_t now_ns);
+bool replay_pause_bookmark_recent(uint64_t now_ns);
+
+// Direct Instant Replay controls (callable from UI buttons, touch gestures, and physical Switch controllers).
+void replay_toggle_play();
+void replay_set_playing(bool playing);
+void replay_toggle_reverse();
+void replay_step_frames(int delta);
+void replay_scrub_to(int frame_index);
+void replay_set_speed_pct(int pct);
+void replay_cycle_speed(int dir);  // +1 faster, -1 slower
+void replay_toggle_ab_loop();
+void replay_clear_ab_loop();
+void replay_jump_start();
+void replay_toggle_trim();
+void replay_set_camera(float zoom, float cam_x, float cam_y);
+void replay_pan_by(float dx_norm, float dy_norm);
+void replay_zoom_by(float factor, float focus_x = 0.5f, float focus_y = 0.5f);
+void replay_reset_camera();
+void replay_cycle_zoom_preset();
+void replay_rotate_camera(int quarter_turns_cw);
+void replay_set_camera_rot(int quarter_turns_cw);
+void replay_toggle_hud();
+void replay_set_hud_hidden(bool hidden);
+void replay_set_hold_scrub(int dir);  // -1 hold rewind, +1 hold fast-forward, -2 hold -1f step, +2 hold +1f step, 0 release
+// Feed full Nintendo Switch controller state while Instant Replay is active (physical pad or virtual).
+// lx, ly, rx, ry in [-1..+1] (ly/ry positive = UP); lt, rt in [0..1].
+void replay_update_pad(uint64_t buttons, float lx, float ly, float rx, float ry, float lt, float rt, uint64_t now_ns);
 uint32_t consume_frame_step();
 uint32_t consume_vsync_step();
 uint32_t consume_audio_render_step();

@@ -40,7 +40,7 @@ import java.util.Set;
  */
 public final class GamepadBindingsDialog {
     private static final String[] ACTIONS = {
-            "FSTEP", "FREW", "PAUSE", "SLOW", "MENU",
+            "REPLAY", "FSTEP", "FREW", "PAUSE", "SLOW", "MENU",
             "M1", "M2", "M3", "M4", "M5", "M6"
     };
 
@@ -589,6 +589,7 @@ public final class GamepadBindingsDialog {
     }
 
     private static String shortActionName(String act, boolean es) {
+        if ("REPLAY".equals(act)) return "Instant Replay";
         if ("FSTEP".equals(act)) return "F+";
         if ("FREW".equals(act)) return "F-";
         if ("PAUSE".equals(act)) return es ? "Pausa" : "Pause";
@@ -598,6 +599,9 @@ public final class GamepadBindingsDialog {
     }
 
     private static String actionTitle(String act, String macroDesc, int frameStep, boolean es) {
+        if ("REPLAY".equals(act)) {
+            return es ? "🎬 Instant Replay (abrir estudio)" : "🎬 Instant Replay (open studio)";
+        }
         if ("FSTEP".equals(act)) {
             return es
                     ? ("F+ (+" + frameStep + "f / mant. 1s: jugar)")

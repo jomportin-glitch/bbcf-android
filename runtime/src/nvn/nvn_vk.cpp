@@ -734,16 +734,23 @@ void gpu_present(uint64_t texture, const int32_t* crop, bool is_paused_redraw) {
         if (sc_log++ < 5) log("gpu_present: make_swapchain failed!");
         return;
     }
+    GpuImage* src = image_of(texture);
+    uint32_t src_w = src ? src->width : 0, src_h = src ? src->height : 0;
+    if (crop && crop[2] > 0 && crop[3] > 0 && src && crop[0] + crop[2] <= int32_t(src->width) &&
+        crop[1] + crop[3] <= int32_t(src->height)) {
+        src_w = uint32_t(crop[2]);
+        src_h = uint32_t(crop[3]);
+    }
     const int want_hist = plat::rewind_buffer_frames();
     const int want_qual = plat::rewind_buffer_quality();
     const int cur_hist = present_history_capacity();
     const int cur_qual = present_history_quality();
-    if (want_hist != cur_hist || (want_hist > 0 && want_qual != cur_qual)) {
+    if (!is_paused_redraw && (want_hist != cur_hist || (want_hist > 0 && want_qual != cur_qual))) {
         if (cur_hist > 0) {
             if (async_gpu()) frame_wait_all();
             p_vkDeviceWaitIdle(g_device);
         }
-        present_history_sync(want_hist, want_qual);
+        present_history_sync(want_hist, want_qual, src_w, src_h);
     }
     uint32_t index = 0;
     VkSemaphore acquired = async_gpu() ? frame_acquire_semaphore() : g_acquired;
@@ -753,7 +760,6 @@ void gpu_present(uint64_t texture, const int32_t* crop, bool is_paused_redraw) {
         return;
     }
     if (!check(r, "vkAcquireNextImageKHR") || !begin()) return;
-    GpuImage* src = image_of(texture);
     GpuImage dst;
     dst.image = g_sc_images[index];
     dst.format = g_sc_format;
@@ -770,16 +776,27 @@ void gpu_present(uint64_t texture, const int32_t* crop, bool is_paused_redraw) {
     }
     GpuImage* show = src;
     const int32_t* show_crop = crop;
+    bool show_yuv = false;
     if (is_paused_redraw) {
-        int off = plat::frame_rewind_offset();
-        if (off > 0) {
-            if (GpuImage* h = present_history_image(off)) {
+        if (plat::instant_replay_active()) {
+            int off = plat::instant_replay_history_offset();
+            if (GpuImage* h = present_history_image_exact(off)) {
                 show = h;
                 show_crop = nullptr;
+                show_yuv = present_history_is_yuv();
+            }
+        } else {
+            int off = plat::frame_rewind_offset();
+            if (off > 0) {
+                if (GpuImage* h = present_history_image(off)) {
+                    show = h;
+                    show_crop = nullptr;
+                    show_yuv = present_history_is_yuv();
+                }
             }
         }
     }
-    bool drawn = show && present_pass_record(g_cb, *show, show_crop, index, is_paused_redraw);  // nvn_present.cpp: leaves dst PRESENT_SRC
+    bool drawn = show && present_pass_record(g_cb, *show, show_crop, index, is_paused_redraw, show_yuv);  // nvn_present.cpp: leaves dst PRESENT_SRC
     if (show && !drawn) transition(g_cb, *show, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     if (!drawn) transition(g_cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     if (show && !drawn) {

@@ -34,7 +34,7 @@ import java.util.Map;
  */
 public class ControlsEditorPanel extends FrameLayout {
     // Standard indices 0..17 match runtime/src/touch_layout.cpp (including L3/R3/STICK/RSTICK);
-    // 18 = SLOW; 19..20 = FREW/FSTEP; 21..26 = M1..M6.
+    // 18 = SLOW; 19..20 = FREW/FSTEP; 21 = REPLAY; 22..27 = M1..M6.
     static final String[] NAMES = {
             "A", "B", "X", "Y", "R", "ZR", "L", "ZL", "MINUS", "PLUS",
             "UP", "DOWN", "LEFT", "RIGHT",
@@ -42,6 +42,7 @@ public class ControlsEditorPanel extends FrameLayout {
             "STICK", "RSTICK",
             "SLOW",
             "FREW", "FSTEP",
+            "REPLAY",
             "M1", "M2", "M3", "M4", "M5", "M6"
     };
     static final String[] LABELS_SWITCH = {
@@ -51,6 +52,7 @@ public class ControlsEditorPanel extends FrameLayout {
             "L-Stick", "R-Stick",
             "SL",
             "F-", "F+",
+            "RP",
             "M1", "M2", "M3", "M4", "M5", "M6"
     };
     static final String[] LABELS_BBTAG = {
@@ -60,6 +62,7 @@ public class ControlsEditorPanel extends FrameLayout {
             "L-Stick", "R-Stick",
             "SL",
             "F-", "F+",
+            "RP",
             "M1", "M2", "M3", "M4", "M5", "M6"
     };
     static final float[][] DEFAULTS = {
@@ -71,6 +74,7 @@ public class ControlsEditorPanel extends FrameLayout {
             {0.150f, 0.76f, 0.120f}, {0.635f, 0.76f, 0.095f},
             {0.500f, 0.175f, 0.048f},
             {0.355f, 0.175f, 0.044f}, {0.645f, 0.175f, 0.044f},
+            {0.500f, 0.070f, 0.042f},
             {0.735f, 0.37f, 0.056f}, {0.835f, 0.37f, 0.056f}, {0.930f, 0.37f, 0.056f},
             {0.640f, 0.58f, 0.056f}, {0.665f, 0.80f, 0.056f}, {0.640f, 0.37f, 0.056f}
     };
@@ -81,6 +85,7 @@ public class ControlsEditorPanel extends FrameLayout {
             8, 20,
             9,
             10, 11,
+            21,
             12, 13, 14, 15, 16, 17
     };
     static final int DPAD_FIRST = 10, DPAD_LAST = 13;
@@ -89,7 +94,8 @@ public class ControlsEditorPanel extends FrameLayout {
     static final int SLOW = 18;
     static final int FRAME_FIRST = 19, FRAME_LAST = 20;
     static final int FREW = 19, FSTEP = 20;
-    static final int MACRO_FIRST = 21;
+    static final int REPLAY = 21;
+    static final int MACRO_FIRST = 22;
     static final int MACRO_COUNT = 6;
 
     static final class MacroDef {
@@ -643,6 +649,7 @@ public class ControlsEditorPanel extends FrameLayout {
         }
         if (i == FREW) return String.format(Locale.US, t("F- (-%df · mant. 1s: jugar) · %d%%", "F- (-%df · hold 1s: play) · %d%%"), frameStepCount, pct);
         if (i == FSTEP) return String.format(Locale.US, t("F+ (+%df · mant. 1s: jugar) · %d%%", "F+ (+%df · hold 1s: play) · %d%%"), frameStepCount, pct);
+        if (i == REPLAY) return String.format(Locale.US, t("Instant Replay (RP) · %d%%", "Instant Replay (RP) · %d%%"), pct);
         if (i >= MACRO_FIRST) {
             MacroDef m = macros[i - MACRO_FIRST];
             return String.format(Locale.US, "M%d [%s] %s:%s · %d%%",
@@ -849,7 +856,8 @@ public class ControlsEditorPanel extends FrameLayout {
                 t("Stick derecho (R-Stick)", "Right Stick (R-Stick)"),
                 t("Botón Cámara Lenta (SLOW)", "Slow-Motion Button (SLOW)"),
                 t("Botón Avanzar +" + frameStepCount + "f / mant. jugar (F+)", "Frame +" + frameStepCount + "f / Hold to Play (F+)"),
-                t("Botón Rebobinar -" + frameStepCount + "f / mant. jugar (F-)", "Rewind -" + frameStepCount + "f / Hold to Play (F-)")
+                t("Botón Rebobinar -" + frameStepCount + "f / mant. jugar (F-)", "Rewind -" + frameStepCount + "f / Hold to Play (F-)"),
+                t("Botón Instant Replay (RP)", "Instant Replay Button (RP)")
         };
         final boolean[] checked = {
                 vis[0], vis[1], vis[2], vis[3], vis[4], vis[5], vis[6], vis[7], vis[8], vis[9],
@@ -858,7 +866,8 @@ public class ControlsEditorPanel extends FrameLayout {
                 vis[STICK], vis[RSTICK],
                 slowmoMode > 0 && vis[SLOW],
                 frameCtrlEnabled && vis[FSTEP],
-                frameCtrlEnabled && vis[FREW]
+                frameCtrlEnabled && vis[FREW],
+                vis[REPLAY]
         };
         new AlertDialog.Builder(host)
                 .setTitle(t("Añadir / Ocultar botones Nintendo Switch", "Add / Hide Nintendo Switch Buttons"))
@@ -899,6 +908,7 @@ public class ControlsEditorPanel extends FrameLayout {
                         }
                         vis[FSTEP] = checked[16];
                         vis[FREW] = checked[17];
+                        vis[REPLAY] = checked[18];
                         frameCtrlEnabled = checked[16] || checked[17];
                         updateFrameBtn();
                         if (selected >= 0 && !vis[selected]) selected = -1;
@@ -1171,6 +1181,7 @@ public class ControlsEditorPanel extends FrameLayout {
         int baseColor(int i) {
             if (i == SLOW) return Color.rgb(24, 196, 138);
             if (i >= FRAME_FIRST && i <= FRAME_LAST) return Color.rgb(242, 162, 42);
+            if (i == REPLAY) return Color.rgb(34, 168, 232);
             if (i == STICK || i == RSTICK) return Color.rgb(45, 212, 191);
             if (i >= DPAD_FIRST && i <= DPAD_LAST) return Color.rgb(90, 200, 250);
             if (i >= MACRO_FIRST) {

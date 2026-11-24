@@ -1021,14 +1021,18 @@ public class Launcher extends Activity {
                 new String[] {"0", "1"},
                 new String[] {"Desactivados", "Activados"},
                 new String[] {"Off", "On"}, 0));
-        options.add(new Option("NX_REWIND_BUFFER", "Búfer de rebobinado visual", "Visual rewind buffer",
-                new String[] {"0", "90", "180", "300", "600"},
-                new String[] {"Desactivado", "1.5s (90f)", "3s (180f)", "5s (300f)", "10s (600f)"},
-                new String[] {"Off", "1.5s (90f)", "3s (180f)", "5s (300f)", "10s (600f)"}, 3));
-        options.add(new Option("NX_REWIND_QUALITY", "Calidad del rebobinado visual", "Visual rewind quality",
-                new String[] {"2", "1", "0"},
-                new String[] {"Nativa (720p)", "Alta (540p)", "Compacta (288p)"},
-                new String[] {"Native (720p)", "High (540p)", "Compact (288p)"}, 0));
+        options.add(new Option("NX_REWIND_BUFFER", "Búfer de Instant Replay / rebobinado", "Instant Replay / rewind buffer",
+                new String[] {"0", "90", "180", "300", "600", "900", "1200"},
+                new String[] {"Desactivado", "1.5s (90f)", "3s (180f)", "5s (300f)", "10s (600f)", "15s (900f)", "20s (1200f)"},
+                new String[] {"Off", "1.5s (90f)", "3s (180f)", "5s (300f)", "10s (600f)", "15s (900f)", "20s (1200f)"}, 4));
+        options.add(new Option("NX_REWIND_QUALITY", "Calidad de Instant Replay (YUV420)", "Instant Replay quality (YUV420)",
+                new String[] {"3", "2", "1", "0"},
+                new String[] {"Nativa (hasta 1080p)", "HD (720p)", "Equilibrada (540p)", "Compacta (360p)"},
+                new String[] {"Full Native (up to 1080p)", "HD (720p)", "Balanced (540p)", "Compact (360p)"}, 0));
+        options.add(new Option("NX_REPLAY_PAUSE_PROMPT", "Botón Instant Replay al pausar (+)", "Instant Replay prompt on + pause",
+                new String[] {"1", "0"},
+                new String[] {"Activado", "Desactivado"},
+                new String[] {"On", "Off"}, 0));
         options.add(new Option("NX_GAMEPAD_LAYOUT", "Botones del mando físico", "Physical gamepad buttons",
                 new String[] {"0", "1"},
                 new String[] {"Nintendo (A dcha, B abajo)", "Xbox / PC (A abajo, B dcha)"},
