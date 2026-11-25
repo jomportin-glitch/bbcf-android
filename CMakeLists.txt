@@ -6,7 +6,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 # The game this build is for: games/<NX_GAME>/ holds what only that game needs (game.cpp: nx/game.h), the shared
 # runtime is the rest. One build directory per game.
-set(NX_GAME "hades" CACHE STRING "Game to build (a folder under games/)")
+set(NX_GAME "bbcf" CACHE STRING "Game to build (a folder under games/)")
 set(NX_GAME_DIR "${CMAKE_SOURCE_DIR}/games/${NX_GAME}")
 if(NOT EXISTS "${NX_GAME_DIR}/game.cpp")
     message(FATAL_ERROR "games/${NX_GAME}/game.cpp not found")
@@ -206,7 +206,7 @@ set(NX_IMPORTER_DIR "${CMAKE_SOURCE_DIR}/android/wonder/importer")
 list(APPEND NX_RUNTIME_SOURCES runtime/src/game_image.cpp "${NX_IMPORTER_DIR}/nximport.cpp" "${NX_IMPORTER_DIR}/nxcrypto.cpp")
 if(WIN32)  # its POSIX calls, on Windows (only these two files see the shim)
     set_source_files_properties("${NX_IMPORTER_DIR}/nximport.cpp" "${NX_IMPORTER_DIR}/nxcrypto.cpp" PROPERTIES
-        INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/games/p5r/tools/win_compat"
+        INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/android/wonder/importer/win_compat"
         COMPILE_DEFINITIONS "_CRT_NONSTDC_NO_WARNINGS")
 endif()
 if(NX_NCE)
@@ -306,15 +306,6 @@ if(EXISTS "${NX_OPUS_DIR}/CMakeLists.txt")
     target_compile_definitions(${NX_GAME} PRIVATE NX_HAVE_OPUS)
 endif()
 
-# P4AU import on the phone (games/p4au/import, ImportActivity)
-if(ANDROID AND (NX_GAME STREQUAL "p4au" OR NX_GAME STREQUAL "p4auimport"))
-    add_library(p4auimport SHARED games/p4au/import/p4au_import_jni.cpp games/p4au/import/p4au_shaders.cpp
-        "${NX_IMPORTER_DIR}/nximport.cpp" "${NX_IMPORTER_DIR}/nxcrypto.cpp")
-    target_include_directories(p4auimport PRIVATE "${NX_IMPORTER_DIR}" games/p4au/import runtime/include)
-    target_compile_options(p4auimport PRIVATE -O2 -fvisibility=hidden -march=armv8-a+crypto)
-    target_link_libraries(p4auimport PRIVATE log dl)
-    target_link_options(p4auimport PRIVATE -Wl,-z,max-page-size=16384)
-endif()
 
 # BlazBlue Central Fiction import on the phone (games/bbcf/import, ImportActivity)
 if(ANDROID AND (NX_GAME STREQUAL "bbcf" OR NX_GAME STREQUAL "bbcfimport"))

@@ -5,7 +5,7 @@
 #   -TestPackage  installs next to the normal build: package <package>.nce, label "<label> (NCE)"
 #   -Release      the public build (CMake NX_RELEASE: no nx.log file, no file-triggered diagnostics; logcat only);
 #                 without it the build directory keeps the setting it has
-param([string]$Game = "p5r", [switch]$Install, [string]$Abis = "arm64-v8a", [switch]$Nce, [switch]$TestPackage, [switch]$Release)
+param([string]$Game = "bbcf", [switch]$Install, [string]$Abis = "arm64-v8a", [switch]$Nce, [switch]$TestPackage, [switch]$Release)
 $ErrorActionPreference = "Stop"
 $root = Split-Path $PSScriptRoot
 # The SDK: ANDROID_HOME, else C:\Android\sdk, else Android Studio's default (%LOCALAPPDATA%\Android\Sdk).
