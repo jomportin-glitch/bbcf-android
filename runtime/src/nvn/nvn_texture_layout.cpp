@@ -52,18 +52,42 @@ uint64_t format_table() {
             }
         }
     }
-    log("nvn: format table not found: every format taken as 1x1, 4 bytes");
+    log("nvn: format table not found in sdk: using built-in NVN format layout fallback");
     return 0;
+}
+
+FormatInfo format_info_fallback(uint32_t format) {
+    // Fallback when an SDK version's internal NVN format table layout isn't matched (e.g. SDK 21.4.1).
+    if (format >= 0x41 && format <= 0x50) {
+        // BC1 (0x41,0x42,0x45,0x46) and BC4 (0x49,0x4a) are 8 bytes per 4x4 block; BC2/BC3/BC5/BC6H/BC7 are 16 bytes.
+        uint32_t b = (format == 0x41 || format == 0x42 || format == 0x45 || format == 0x46 ||
+                      format == 0x49 || format == 0x4a)
+                         ? 8u
+                         : 16u;
+        return {4, 4, b};
+    }
+    if (format >= 0x79 && format <= 0x94) {
+        static constexpr uint8_t kBw[14] = {4, 5, 5, 6, 6, 8, 8, 8, 10, 10, 10, 10, 12, 12};
+        static constexpr uint8_t kBh[14] = {4, 4, 5, 5, 6, 5, 6, 8, 5, 6, 8, 10, 10, 12};
+        uint32_t idx = (format >= 0x87) ? (format - 0x87) : (format - 0x79);
+        return {kBw[idx], kBh[idx], 16};
+    }
+    if (format == 0x33 || format == 0x35) return {1, 1, 4};  // D24, D24S8
+    if (format == 0x36) return {1, 1, 8};                    // D32FS8
+    if (format == 0x3f) return {1, 1, 4};                    // R11G11B10F
+    VkFormat vf = vk_format(format);
+    uint32_t b = vk_block_bytes(vf);
+    if (b) return {1, 1, b};
+    return {1, 1, 4};
 }
 
 FormatInfo format_info(uint32_t format) {
     static const uint64_t table = format_table();
-    FormatInfo f;
-    if (!table || format >= kFormatCount) return f;
+    if (!table || format >= kFormatCount) return format_info_fallback(format);
     const uint32_t* e = reinterpret_cast<const uint32_t*>(table + uint64_t(format) * g_format_entry);
     uint32_t bw = e[2] & 0xFF, bh = (e[2] >> 8) & 0xFF, bytes = e[4] & 0xFF;
-    if (bw && bh && bytes) f = {bw, bh, bytes};
-    return f;
+    if (bw && bh && bytes) return {bw, bh, bytes};
+    return format_info_fallback(format);
 }
 
 uint32_t div_up(uint32_t a, uint32_t b) { return (a + b - 1) / b; }
@@ -80,15 +104,22 @@ struct Layout {
 };
 
 Layout compute(CPU& c, uint64_t builder) {
+    uint32_t target = uint32_t(driver(c, "nvnTextureBuilderGetTarget", {builder}));
     uint32_t format = uint32_t(driver(c, "nvnTextureBuilderGetFormat", {builder}));
     uint32_t width = std::max<uint32_t>(1, uint32_t(driver(c, "nvnTextureBuilderGetWidth", {builder})));
     uint32_t height = std::max<uint32_t>(1, uint32_t(driver(c, "nvnTextureBuilderGetHeight", {builder})));
     uint32_t depth = std::max<uint32_t>(1, uint32_t(driver(c, "nvnTextureBuilderGetDepth", {builder})));
+    if (target == 8 && depth < 6) depth = 6;  // NVN_TEXTURE_TARGET_CUBEMAP implicitly has 6 faces
     uint32_t levels = std::max<uint32_t>(1, uint32_t(driver(c, "nvnTextureBuilderGetLevels", {builder})));
     uint32_t samples = std::max<uint32_t>(1, uint32_t(driver(c, "nvnTextureBuilderGetSamples", {builder})));
     uint32_t stride = uint32_t(driver(c, "nvnTextureBuilderGetStride", {builder}));
     FormatInfo f = format_info(format);
     Layout l;
+    if (target == 10) {  // NVN_TEXTURE_TARGET_BUFFER: 1D linear elements
+        l.size = uint64_t(width) * f.bytes;
+        l.alignment = 0x100;
+        return l;
+    }
     if (stride) {  // linear (pitch) texture
         l.size = uint64_t(stride) * div_up(height, f.block_h) * depth;
         l.alignment = 0x100;

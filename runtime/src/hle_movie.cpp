@@ -48,8 +48,11 @@ namespace {
 
 struct MediaValue {
     int32_t i = 0;
+    int64_t i64 = 0;
     int32_t rect[4] = {};
     std::string s;
+    bool has_num = false;
+    bool has_i64 = false;
     bool is_rect = false;
 };
 using MediaMap = std::map<std::string, MediaValue>;
@@ -57,7 +60,21 @@ using MediaMap = std::map<std::string, MediaValue>;
 MediaMap* media(uint64_t md) { return md ? reinterpret_cast<MediaMap*>(ld<uint64_t>(md)) : nullptr; }
 
 void md_set(uint64_t md, const char* key, int32_t v) {
-    if (MediaMap* m = media(md)) (*m)[key].i = v;
+    if (MediaMap* m = media(md)) {
+        MediaValue& mv = (*m)[key];
+        mv.i = v;
+        mv.has_num = true;
+    }
+}
+
+void md_set64(uint64_t md, const char* key, int64_t v) {
+    if (MediaMap* m = media(md)) {
+        MediaValue& mv = (*m)[key];
+        mv.i64 = v;
+        mv.i = int32_t(v);
+        mv.has_i64 = true;
+        mv.has_num = true;
+    }
 }
 
 void md_set_rect(uint64_t md, const char* key, int32_t l, int32_t t, int32_t r, int32_t b) {
@@ -88,7 +105,25 @@ bool md_get(uint64_t md, const char* key, int32_t& out) {
     return true;
 }
 
+bool md_get64(uint64_t md, const char* key, int64_t& out) {
+    MediaMap* m = media(md);
+    auto it = m ? m->find(key) : MediaMap::iterator{};
+    if (!m || it == m->end() || it->second.is_rect || !it->second.has_num) return false;
+    out = it->second.has_i64 ? it->second.i64 : int64_t(it->second.i);
+    return true;
+}
+
 void MediaDataCtor(CPU& c) { st<uint64_t>(c.x[0], reinterpret_cast<uint64_t>(new MediaMap)); }
+void MediaDataCopyCtor(CPU& c) {
+    const MediaMap* src = media(c.x[1]);
+    st<uint64_t>(c.x[0], reinterpret_cast<uint64_t>(src ? new MediaMap(*src) : new MediaMap));
+}
+void MediaDataCopyAssign(CPU& c) {
+    MediaMap* dst = media(c.x[0]);
+    const MediaMap* src = media(c.x[1]);
+    if (dst && src && dst != src) *dst = *src;
+    else if (!dst) st<uint64_t>(c.x[0], reinterpret_cast<uint64_t>(src ? new MediaMap(*src) : new MediaMap));
+}
 void MediaDataDtor(CPU& c) {
     delete media(c.x[0]);
     st<uint64_t>(c.x[0], 0);
@@ -101,6 +136,13 @@ void MediaDataFindInt32(CPU& c) {
     int32_t v = 0;
     bool found = md_get(c.x[0], reinterpret_cast<const char*>(c.x[1]), v);
     if (found && c.x[2]) st<int32_t>(c.x[2], v);
+    c.x[0] = found;
+}
+// bool FindInt64(const char* key, int64_t* out) const
+void MediaDataFindInt64(CPU& c) {
+    int64_t v = 0;
+    bool found = md_get64(c.x[0], reinterpret_cast<const char*>(c.x[1]), v);
+    if (found && c.x[2]) st<int64_t>(c.x[2], v);
     c.x[0] = found;
 }
 // bool FindString(const char* key, const char** out) const: the map keeps the string alive.
@@ -143,6 +185,8 @@ void BufferBase(CPU& c) { c.x[0] = ld<uint64_t>(c.x[0] + kBufBase); }
 void BufferSize(CPU& c) { c.x[0] = uint32_t(ld<int32_t>(c.x[0] + kBufSize)); }
 void BufferOffset(CPU& c) { c.x[0] = uint32_t(ld<int32_t>(c.x[0] + kBufOffset)); }
 void BufferCapacity(CPU& c) { c.x[0] = ld<uint64_t>(c.x[0] + kBufCapacity); }
+void BufferSetNvnDev(CPU& c) { c.x[0] = 0; }
+void BufferSetNvnSync(CPU& c) { c.x[0] = 0; }
 
 // ---- Decoder -----------------------------------------------------------------------------------------------------
 
@@ -1103,6 +1147,7 @@ void ExtractorGetTrackConfiguration(CPU& c) {
     const uint64_t md = c.x[2];
     md_set_str(md, "mime", t.mime.empty() ? std::string("application/octet-stream") : t.mime);
     md_set(md, "max-input-size", int32_t(t.max_sample_size + 4096 + (t.video ? t.max_sample_size / 8 : 0)));
+    if (t.duration_us > 0) md_set64(md, "durationUs", t.duration_us);
     if (t.video) {
         md_set(md, "width", t.width);
         md_set(md, "height", t.height);
@@ -1396,9 +1441,13 @@ NX_HLE("_ZN5movie17SetThreadPriorityEi", SetThreadPriority);
 NX_HLE("_ZN5movie17GetThreadPriorityEv", GetThreadPriority);
 NX_HLE("_ZN5movie33CreateVp9DecoderConfigurationDataEiiiPNS_9MediaDataE", CreateVp9DecoderConfigurationData);
 NX_HLE("_ZN5movie9MediaDataC1Ev", MediaDataCtor);
+NX_HLE("_ZN5movie9MediaDataC1ERKS0_", MediaDataCopyCtor);
+NX_HLE("_ZN5movie9MediaDataC2ERKS0_", MediaDataCopyCtor);
+NX_HLE("_ZN5movie9MediaDataaSERKS0_", MediaDataCopyAssign);
 NX_HLE("_ZN5movie9MediaDataD1Ev", MediaDataDtor);
 NX_HLE("_ZN5movie9MediaData5ClearEv", MediaDataClear);
 NX_HLE("_ZNK5movie9MediaData9FindInt32EPKcPi", MediaDataFindInt32);
+NX_HLE("_ZNK5movie9MediaData9FindInt64EPKcPl", MediaDataFindInt64);
 NX_HLE("_ZNK5movie9MediaData8FindRectEPKcPiS3_S3_S3_", MediaDataFindRect);
 NX_HLE("_ZNK5movie9MediaData10FindStringEPKcPS2_", MediaDataFindString);
 NX_HLE("_ZNK5movie6Buffer4SizeEv", BufferSize);
@@ -1430,6 +1479,8 @@ NX_HLE("_ZN5movie6Buffer18SetDataAndCapacityEPvm", BufferSetDataAndCapacity);
 NX_HLE("_ZN5movie6Buffer8SetRangeEii", BufferSetRange);
 NX_HLE("_ZNK5movie6Buffer4BaseEv", BufferBase);
 NX_HLE("_ZNK5movie6Buffer8CapacityEv", BufferCapacity);
+NX_HLE("_ZN5movie6Buffer9SetNvnDevEPv", BufferSetNvnDev);
+NX_HLE("_ZN5movie6Buffer10SetNvnSyncEPv", BufferSetNvnSync);
 NX_HLE("_ZN5movie7DecoderC1ENS_11DecoderTypeENS_19DecoderOutputFormatENS_11DecoderModeEi", DecoderCtor);
 NX_HLE("_ZN5movie7DecoderC2ENS_11DecoderTypeENS_19DecoderOutputFormatENS_11DecoderModeEi", DecoderCtor);
 NX_HLE("_ZN5movie7DecoderC1ENS_11DecoderTypeENS_19DecoderOutputFormatE", DecoderCtor);

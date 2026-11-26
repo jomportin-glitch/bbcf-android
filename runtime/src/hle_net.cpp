@@ -51,7 +51,7 @@ NX_HLE("_ZN2nn6socket11GetAddrInfoEPKcS2_PKNS0_8AddrInfoEPPS3_", eai_fail);
 NX_HLE("_ZN2nn6socket12FreeAddrInfoEPNS0_8AddrInfoE", ok);
 NX_HLE("_ZN2nn6socket9InetHtonlEj", htonl_);
 NX_HLE("_ZN2nn6socket9InetHtonsEt", htons_);
-NX_HLE("_ZN2nn3ssl7Context6CreateENS1_10SslVersionE", result_fail);
+NX_HLE("_ZN2nn3ssl7Context6CreateENS1_10SslVersionE", ok);
 NX_HLE("_ZN2nn3nsd9ResolveExEPNS0_4FqdnERKS1_", result_fail);
 NX_HLE("_ZN2nn3err9ShowErrorENS_6ResultE", show_error);
 

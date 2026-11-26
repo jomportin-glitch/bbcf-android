@@ -101,9 +101,11 @@ bool astc_decoded(uint32_t f) {
 }
 
 bool native_r11g11b10();  // nvn_caps.cpp
+bool native_d24s8();      // nvn_caps.cpp
 
 VkFormat vk_format(uint32_t f) {
     if (f == 0x3f && native_r11g11b10()) return VK_FORMAT_B10G11R11_UFLOAT_PACK32;  // nvn_caps.cpp
+    if (f == 0x35 && native_d24s8()) return VK_FORMAT_D24_UNORM_S8_UINT;           // nvn_caps.cpp
     if (f < sizeof kFormats / sizeof kFormats[0]) return kFormats[f].vk;
     if (f >= 0x79 && f <= 0x86) return astc_decoded(f) ? VK_FORMAT_R8G8B8A8_UNORM : kAstc[f - 0x79];
     if (f >= 0x87 && f <= 0x94) return astc_decoded(f) ? VK_FORMAT_R8G8B8A8_SRGB : kAstcSrgb[f - 0x87];

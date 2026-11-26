@@ -17,6 +17,7 @@
 #include <atomic>
 #include <vector>
 #include <map>
+#include <unordered_map>
 #ifdef __linux__
 #include <dirent.h>
 #include <unistd.h>
@@ -325,23 +326,61 @@ void QueueWaitSync(CPU& c) { c.x[0] = 1; }  // NVNboolean (NVNqueue*, const NVNs
 
 // ---- windows ----------------------------------------------------------------------------------------------------
 
+static std::mutex g_window_builder_lock;
+static std::unordered_map<uint64_t, std::vector<uint64_t>> g_window_builder_textures;
+
+void WindowBuilderSetDefaults(CPU& c) {
+    {
+        std::lock_guard lk(g_window_builder_lock);
+        g_window_builder_textures.erase(c.x[0]);
+    }
+    driver(c, "nvnWindowBuilderSetDefaults", {c.x[0]});
+}
+
+void WindowBuilderSetTextures(CPU& c) {
+    uint64_t builder = c.x[0];
+    int n = int(int32_t(c.x[1]));
+    uint64_t textures_ptr = c.x[2];
+    {
+        std::lock_guard lk(g_window_builder_lock);
+        auto& list = g_window_builder_textures[builder];
+        list.clear();
+        if (n > 0 && n <= 16 && textures_ptr) {
+            for (int k = 0; k < n; k++) list.push_back(ld<uint64_t>(textures_ptr + uint64_t(k) * 8));
+        }
+    }
+    driver(c, "nvnWindowBuilderSetTextures", {builder, uint64_t(uint32_t(n)), textures_ptr});
+}
+
 void WindowInitialize(CPU& c) {  // NVNboolean (NVNwindow*, const NVNwindowBuilder*)
     uint64_t guest = c.x[0], builder = c.x[1];
     auto& w = make<Window>(guest);
     // NVNwindowBuilder struct layout (NintendoSDK):
     // +0x00: NVNdevice* device
-    // +0x08: int32_t numTextures (set by nvnWindowBuilderSetTextures)
+    // +0x08: int32_t numTextures (set by nvnWindowBuilderSetTextures; offsets can vary across SDK versions)
     // +0x10: const NVNtexture* const* textures
     // +0x18: void* nativeWindow (set by nvnWindowBuilderSetNativeWindow)
     // +0x20: int32_t presentIntervalMinus1 (set by nvnWindowBuilderSetPresentInterval)
-    int n = ld<int32_t>(builder + 8);
-    uint64_t textures_ptr = ld<uint64_t>(builder + 16);
-    if (n > 0 && textures_ptr) {
-        for (int k = 0; k < n; k++) {
-            uint64_t tex = ld<uint64_t>(textures_ptr + k * 8);
-            w.textures.push_back(tex);
+    bool populated = false;
+    {
+        std::lock_guard lk(g_window_builder_lock);
+        auto it = g_window_builder_textures.find(builder);
+        if (it != g_window_builder_textures.end() && !it->second.empty()) {
+            w.textures = it->second;
+            populated = true;
         }
     }
+    if (!populated) {
+        int n = ld<int32_t>(builder + 8);
+        uint64_t textures_ptr = ld<uint64_t>(builder + 16);
+        if (n > 0 && textures_ptr) {
+            for (int k = 0; k < n; k++) {
+                uint64_t tex = ld<uint64_t>(textures_ptr + k * 8);
+                w.textures.push_back(tex);
+            }
+        }
+    }
+    int n = int(w.textures.size());
     w.active = n > 0 ? n : 1;
     w.interval = int(driver(c, "nvnWindowBuilderGetPresentInterval", {builder}));
     if (w.interval <= 0) w.interval = 1;
@@ -615,8 +654,8 @@ void WindowSetPresentInterval(CPU& c) {
 // one. On the Switch the texture-available sync of the next acquire does this; ours is signaled at once, so without
 // it the game runs as fast as it can once it is faster than 60 fps. A late frame is not snapped to the next vsync
 // (an 18 ms frame stays 18 ms, not 33). NX_NO_FRAME_LIMIT=1: unpaced.
-// Returns how late this present came against the schedule (0: on time, after any sleep).
-uint64_t pace_present(int interval, bool reset_timer = false) {
+// Returns signed lateness of this present against the schedule (>0: late, <0: early, 0: on time / reset).
+int64_t pace_present(int interval, bool reset_timer = false) {
     static const bool off = std::getenv("NX_NO_FRAME_LIMIT") != nullptr;
     static uint64_t prev = 0;
     static uint64_t next = 0;
@@ -624,17 +663,21 @@ uint64_t pace_present(int interval, bool reset_timer = false) {
         prev = 0;
         next = 0;
     }
-    if (off || interval <= 0) return 0;
+    if (off) return 0;
+    const bool no_sleep = (interval <= 0) && plat::game_speed_pct() >= 100;
+    const int pace_interval = interval > 0 ? interval : 1;
     uint64_t now = plat::monotonic_ns();
-    const uint64_t late = (plat::game_speed_pct() < 100 || reset_timer) ? 0 : (next && now > next ? now - next : 0);
+    const int64_t delta = (plat::game_speed_pct() < 100 || reset_timer || !next)
+                              ? 0
+                              : (now >= next ? int64_t(now - next) : -int64_t(next - now));
     uint64_t gen = plat::game_speed_gen();
-    if (next > now && !plat::frame_paused()) {
+    if (!no_sleep && next > now && !plat::frame_paused()) {
         for (;;) {
             if (plat::frame_paused()) break;
             now = plat::monotonic_ns();
             if (plat::game_speed_gen() != gen) {
                 gen = plat::game_speed_gen();
-                uint64_t new_period = uint64_t(interval) * effective_display_period_ns();
+                uint64_t new_period = uint64_t(pace_interval) * effective_display_period_ns();
                 next = prev ? prev + new_period : now;
             }
             if (now >= next) break;
@@ -646,10 +689,10 @@ uint64_t pace_present(int interval, bool reset_timer = false) {
     at2 += interval >= 2;
     if (++presents % 600 == 0)
         log("nvn: %llu of the last 600 presents at interval >= 2", (unsigned long long)at2), at2 = 0, log_wait_sites();
-    uint64_t period = uint64_t(interval) * effective_display_period_ns();
-    prev = (next > now ? next : now);
+    uint64_t period = uint64_t(pace_interval) * effective_display_period_ns();
+    prev = (!no_sleep && next > now) ? next : now;
     next = prev + period;
-    return late;
+    return delta;
 }
 
 void QueuePresentTexture(CPU& c) {
@@ -727,16 +770,39 @@ void QueuePresentTexture(CPU& c) {
 #endif
             }
         }
-        const uint64_t late = pace_present(w->interval, was_paused);
+        const int64_t delta = pace_present(w->interval, was_paused);
+        plat::on_frame_presented_clock(plat::monotonic_ns() * 192ull / 10000ull);
+#if NX_NCE
+        if (plat::game_speed_pct() < 100 || plat::smooth_clock_enabled()) nce::sync_tick_offset();
+#endif
         const int mode = frameskip_mode();
-        static const uint64_t skip_threshold = []() -> uint64_t {
+        static const int64_t skip_threshold = []() -> int64_t {
             const char* e = std::getenv("NX_FRAMESKIP_THRESHOLD_MS");
-            if (e && std::atoi(e) > 0) return uint64_t(std::atoi(e)) * 1000000ull;
-            return display_period_ns() / 3;  // ~5.5 ms late (frame period > 22.2 ms, < 45 fps)
+            if (e && std::atoi(e) > 0) return int64_t(std::atoi(e)) * 1000000ll;
+            return int64_t(display_period_ns() / 3);  // ~5.5 ms late (frame period > 22.2 ms, < 45 fps)
         }();
-        g_skip_next = (plat::game_speed_pct() < 100 || was_paused || plat::frame_paused())
-                          ? false
-                          : (mode == 2 ? !skipped : mode == 1 && !skipped && late > skip_threshold);
+        static const int max_skips = [] {
+            const char* e = std::getenv("NX_FRAMESKIP_MAX");
+            return e && std::atoi(e) > 0 ? std::clamp(std::atoi(e), 1, 4) : 2;
+        }();
+        static int64_t debt_ns = 0;
+        static int consec_skips = 0;
+        if (plat::game_speed_pct() < 100 || was_paused || plat::frame_paused() || mode == 0) {
+            debt_ns = 0;
+            consec_skips = 0;
+            g_skip_next = false;
+        } else if (mode == 2) {
+            debt_ns = 0;
+            bool skip_next = !skipped;
+            consec_skips = skip_next ? 1 : 0;
+            g_skip_next = skip_next;
+        } else {
+            const int64_t period_ns = int64_t(effective_display_period_ns());
+            debt_ns = std::clamp<int64_t>(debt_ns + delta, 0, period_ns * 3);
+            bool skip_next = (debt_ns > skip_threshold) && (consec_skips < max_skips);
+            consec_skips = skip_next ? (consec_skips + 1) : 0;
+            g_skip_next = skip_next;
+        }
     }
     work_from = plat::monotonic_ns();
     uint64_t n = ++g_presents;
@@ -753,9 +819,17 @@ void QueuePresentTexture(CPU& c) {
                 (unsigned long long)g_tl[k].arg);
     }
     if (n == 1 || (n & (n - 1)) == 0) log("nvn: present #%llu (texture %d)", (unsigned long long)n, int(c.x[2]));
-    if (frameskip_mode() && n % 600 == 0)
-        log("nvn: frameskip: %llu of the last 600 frames not drawn", (unsigned long long)g_frames_skipped),
-            g_frames_skipped = 0;
+    static uint64_t fs_window_ns = 0;
+    if (n == 1) fs_window_ns = work_from;
+    if (n % 600 == 0) {
+        double dt_s = fs_window_ns && work_from > fs_window_ns ? double(work_from - fs_window_ns) / 1e9 : 0.0;
+        double hz = dt_s > 0.0 ? 600.0 / dt_s : 0.0;
+        fs_window_ns = work_from;
+        if (frameskip_mode())
+            log("nvn: frameskip: %llu of the last 600 frames not drawn (%.1f logic Hz, %.1f drawn fps)",
+                (unsigned long long)g_frames_skipped, hz, dt_s > 0.0 ? double(600 - g_frames_skipped) / dt_s : 0.0);
+        g_frames_skipped = 0;
+    }
     g_frame++;
     det::on_present();
     netplay::on_frame();  // netplay: the input exchange and the stall before the next frame
@@ -767,6 +841,7 @@ void WindowSetCrop(CPU& c) {
     if (auto* w = get<Window>(c.x[0])) {
         int32_t v[4] = {int32_t(c.x[1]), int32_t(c.x[2]), int32_t(c.x[3]), int32_t(c.x[4])};
         uw_crop(v);  // NX_ULTRAWIDE
+        res_scale_crop(v);  // NX_RENDER_RES=540p/480p
         if (std::memcmp(v, w->crop, sizeof v) != 0) {
             static int logged = 0;
             if (logged++ < 20) log("nvn: window crop %d,%d %dx%d", v[0], v[1], v[2], v[3]);
@@ -789,8 +864,11 @@ NX_HLE("nvnQueueSubmitCommands", QueueSubmitCommands);
 NX_HLE("nvnQueueFlush", QueueFlush);
 NX_HLE("nvnQueueFinish", QueueFinish);
 NX_HLE("nvnQueueFenceSync", QueueFenceSync);
+NX_HLE("nvnCommandBufferFenceSync", QueueFenceSync);
 NX_HLE("nvnQueueWaitSync", QueueWaitSync);
 NX_HLE("nvnQueuePresentTexture", QueuePresentTexture);
+NX_HLE("nvnWindowBuilderSetDefaults", WindowBuilderSetDefaults);
+NX_HLE("nvnWindowBuilderSetTextures", WindowBuilderSetTextures);
 NX_HLE("nvnWindowInitialize", WindowInitialize);
 NX_HLE("nvnWindowFinalize", WindowFinalize);
 NX_HLE("nvnWindowAcquireTexture", WindowAcquireTexture);

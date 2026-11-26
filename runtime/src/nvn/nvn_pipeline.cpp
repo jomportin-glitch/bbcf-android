@@ -86,19 +86,28 @@ VkShaderStageFlags stage_bit(ShaderStage s) {
 
 // `kinds`: per vertex input location, 0 float or the integer kind of its attribute format (vertex_int_kind).
 // `unwritten`: fragment input locations the vertex stage does not write (default_unwritten_inputs).
-VkShaderModule module_of(const ShaderInfo* s, const uint8_t* kinds = nullptr, uint32_t unwritten = 0) {
-    static std::map<std::tuple<const ShaderInfo*, std::string, uint32_t>, VkShaderModule> cache;
+// `base_instance_zero`: replace BuiltIn BaseInstance load with 0 for 3D slice-loop draws (patch_base_instance_zero).
+VkShaderModule module_of(const ShaderInfo* s, const uint8_t* kinds = nullptr, uint32_t unwritten = 0,
+                         bool base_instance_zero = false, uint8_t fs_discard = 0) {
+    static std::map<std::tuple<const ShaderInfo*, std::string, uint32_t, bool, uint8_t>, VkShaderModule> cache;
     // The integer-vertex-input patch (skinned models' bone indices; without it Metal refuses every character's
     // pipeline, DEBUG.md #25/#26). NX_INT_ATTRIBS=0 turns it off.
     static const char* int_env = std::getenv("NX_INT_ATTRIBS");
     static const bool off = int_env && int_env[0] == '0';
     std::string k = kinds && !off ? std::string(reinterpret_cast<const char*>(kinds), 16) : std::string(16, '\0');
-    auto& m = cache[{s, k, unwritten}];
+    auto& m = cache[{s, k, unwritten, base_instance_zero, fs_discard}];
     if (!m) {
         const uint64_t module_t0 = plat::monotonic_ns();
         bool is_patched = false;
         const uint8_t* int_kinds = k != std::string(16, '\0') ? reinterpret_cast<const uint8_t*>(k.data()) : nullptr;
-        std::vector<uint32_t> code = patched_spirv(s, int_kinds, unwritten, &is_patched);
+        std::vector<uint32_t> code = patched_spirv(s, int_kinds, unwritten, &is_patched, fs_discard);
+        if (s->stage == ShaderStage::Vertex && base_instance_zero) {
+            std::vector<uint32_t> sliced;
+            if (patch_base_instance_zero(code, sliced))
+                code.swap(sliced);
+            else
+                log("nvn/vk: shader %s: base_instance_zero not patched", s->hash.c_str());
+        }
         if (s->stage == ShaderStage::Vertex && uw_on()) {  // NX_ULTRAWIDE: gl_Position.x * spec constant 0
             std::vector<uint32_t> scaled;
             if (patch_x_scale(code, scaled)) code.swap(scaled);
@@ -206,7 +215,7 @@ VkImageView view_of(GpuImage& img, VkImageViewType type, const ViewInfo& view) {
              kSwizzle[swizzle >> 24]};
     }
     uint32_t base = std::min(view.base_level, img.levels - 1);
-    uint32_t levels = view.levels ? std::min(view.levels, img.levels - base) : img.levels - base;
+    uint32_t levels = (view.levels && !img.auto_mips) ? std::min(view.levels, img.levels - base) : img.levels - base;
     uint32_t min_layer = std::min(view.min_layer, img.layers - 1);
     bool whole = base == 0 && levels == img.levels && min_layer == 0 && (!view.layers || view.layers == img.layers);
     VkFormat format = view_format(img, view.format);
@@ -262,8 +271,23 @@ const ProgramLayout& program_layout(const std::vector<const ShaderInfo*>& stages
     static std::map<std::vector<const ShaderInfo*>, ProgramLayout> cache;
     static const std::pair<const std::vector<const ShaderInfo*>, ProgramLayout>* last = nullptr;  // entries stay
     if (last && last->first == stages) return last->second;  // runs of draws use one program
+    struct PairSlot {
+        const ShaderInfo* a = nullptr;
+        const ShaderInfo* b = nullptr;
+        const ProgramLayout* layout = nullptr;
+    };
+    static PairSlot pair_cache[256];
+    PairSlot* ps = nullptr;
+    if (stages.size() == 2) {
+        const uint64_t h = (uintptr_t(stages[0]) >> 4) * 0x9E3779B97F4A7C15ull ^ (uintptr_t(stages[1]) >> 4);
+        ps = &pair_cache[(h ^ (h >> 32)) & 255u];
+        if (ps->layout && ps->a == stages[0] && ps->b == stages[1]) return *ps->layout;
+    }
     auto it = cache.find(stages);
-    if (it != cache.end()) return (last = &*it)->second;
+    if (it != cache.end()) {
+        if (ps) *ps = {stages[0], stages[1], &it->second};
+        return (last = &*it)->second;
+    }
     std::map<uint32_t, VkDescriptorSetLayoutBinding> sets[4];
     for (const ShaderInfo* s : stages)
         for (const DescriptorBinding& b : s->refl.bindings) {
@@ -738,6 +762,7 @@ PipelineKey canonical_key(const PipelineKey& in) {
     k.polygon.offset_enables = in.polygon.offset_enables & offset_bit ? 7 : 0;
     k.depth_clamp = in.depth_clamp && vk_features().depthClamp ? 1 : 0;
     k.alpha_to_coverage = in.alpha_to_coverage ? 1 : 0;
+    k.layered_3d = in.layered_3d & 3u;
     k.uw_x = in.uw_x;
     return k;
 }
@@ -770,12 +795,30 @@ std::unique_ptr<PipeBuild> prepare_graphics_pipeline(const PipelineKey& key, con
         log("nvn/vk: vs %s inputs (location:format/stream+offset)%s", key.vs->hash.c_str(), line.c_str());
     }
     uint32_t unwritten = unwritten_inputs(key.vs, key.fs);
+    uint8_t fs_discard = 0;
+    if (key.fs && key.color_count == 1 && key.color.blend_enable[0] &&
+        (key.depth_format == VK_FORMAT_UNDEFINED || (!key.depth.depth_write && !key.depth.stencil_test))) {
+        const BlendTarget& b = key.blend[0];
+        const VkBlendFactor sc = vk_blend_factor(b.src_rgb), dc = vk_blend_factor(b.dst_rgb);
+        const VkBlendFactor sa = vk_blend_factor(b.src_a), da = vk_blend_factor(b.dst_a);
+        const bool add = vk_blend_op(b.eq_rgb) == VK_BLEND_OP_ADD && vk_blend_op(b.eq_a) == VK_BLEND_OP_ADD;
+        const bool dc_noop = (dc == VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA || dc == VK_BLEND_FACTOR_ONE);
+        const bool da_noop = (da == VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA || da == VK_BLEND_FACTOR_ONE);
+        const bool sa_noop = (sa == VK_BLEND_FACTOR_SRC_ALPHA || sa == VK_BLEND_FACTOR_ONE || sa == VK_BLEND_FACTOR_ZERO);
+        if (add && dc_noop && da_noop && sa_noop) {
+            if (sc == VK_BLEND_FACTOR_SRC_ALPHA) fs_discard = 1;
+            else if (sc == VK_BLEND_FACTOR_ONE ||
+                     (sc == VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR && dc == VK_BLEND_FACTOR_ONE))
+                fs_discard = 2;
+        }
+    }
     for (const ShaderInfo* s : {key.vs, key.fs}) {
         if (!s) continue;
         auto& st = stages[nstages++];
         st.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
         st.stage = VkShaderStageFlagBits(stage_bit(s->stage));
-        st.module = module_of(s, s == key.vs ? int_kinds : nullptr, s == key.fs ? unwritten : 0);
+        st.module = module_of(s, s == key.vs ? int_kinds : nullptr, s == key.fs ? unwritten : 0,
+                              s == key.vs && key.layered_3d != 0, s == key.fs ? fs_discard : uint8_t(0));
         st.pName = "main";
         if (s == key.vs && key.uw_x > 0) {  // NX_ULTRAWIDE: constant 0 of the patched vertex module
             static VkSpecializationMapEntry entry{0, 0, sizeof(float)};
@@ -961,11 +1004,17 @@ void apply_texel_writes(VkCommandBuffer cb, Texture& t, GpuImage& img) {
     }
     if (writes.empty()) return;
     img.texels = true;
+    const bool decode_bc = img.auto_mips || bc_host_decode(t.format);
     VkImageLayout back = img.layout;
-    transition(cb, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    if (!decode_bc) transition(cb, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     bool is3d = img.view_type == VK_IMAGE_VIEW_TYPE_3D;
     for (const auto& w : writes) {
         if (w.level >= img.levels) continue;
+        if (decode_bc) {
+            int32_t region[6] = {int32_t(w.x), int32_t(w.y), int32_t(w.z), int32_t(w.w), int32_t(w.h), int32_t(w.d)};
+            upload_region(cb, t, img, w.level, 0, region, w.data.data());
+            continue;
+        }
         Upload u = upload(w.data.data(), w.data.size(), 16);
         VkBufferImageCopy r{};
         r.bufferOffset = u.offset;
@@ -977,7 +1026,9 @@ void apply_texel_writes(VkCommandBuffer cb, Texture& t, GpuImage& img) {
         r.imageExtent = {w.w, w.h, is3d ? w.d : 1};
         p_vkCmdCopyBufferToImage(cb, u.buffer, img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
     }
-    if (back != VK_IMAGE_LAYOUT_UNDEFINED) transition(cb, img, back);
+    if (!decode_bc && back != VK_IMAGE_LAYOUT_UNDEFINED) transition(cb, img, back);
+    else if (decode_bc && img.layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+        transition(cb, img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 }
 
 uint64_t g_submit_serial = 0;
@@ -989,17 +1040,24 @@ void pipeline_begin_submit() {
 
 uint64_t g_not_ready[6];  // why sampled_ready said no: no image, dirty, texel writes, rendered, not uploaded, layout
 
-bool sampled_ready(uint64_t texture) {
-    Texture* t = get<Texture>(texture);
-    if (!t || !t->image) return g_not_ready[0]++, false;  // no image yet (missing textures are the caller's)
-    check_linear_content(*t);
-    if (t->dirty && !t->image->rendered) return g_not_ready[1]++, false;
-    if (t->has_writes.load(std::memory_order_acquire)) return g_not_ready[2]++, false;  // no lock (nvn.h)
-    const GpuImage& img = *t->image;
-    bool ok = img.rendered ? img.layout == VK_IMAGE_LAYOUT_GENERAL
+bool sampled_ready_tex(Texture& t) {
+    if (!t.image) return g_not_ready[0]++, false;
+    check_linear_content(t);
+    if (t.dirty && !t.image->rendered) return g_not_ready[1]++, false;
+    if (t.has_writes.load(std::memory_order_acquire)) return g_not_ready[2]++, false;  // no lock (nvn.h)
+    const GpuImage& img = *t.image;
+    const VkImageLayout want_rt =
+        optimal_rt_layout() ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
+    bool ok = img.rendered ? img.layout == want_rt
                            : img.uploaded && img.layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     if (!ok) g_not_ready[img.rendered ? 3 : !img.uploaded ? 4 : 5]++;
     return ok;
+}
+
+bool sampled_ready(uint64_t texture) {
+    Texture* t = get<Texture>(texture);
+    if (!t) return g_not_ready[0]++, false;
+    return sampled_ready_tex(*t);
 }
 
 void sampled_ready_log() {
@@ -1013,7 +1071,8 @@ VkImageView attachment_view(GpuImage& img, uint32_t level, uint32_t layer, VkFor
     if (format == VK_FORMAT_UNDEFINED) format = img.format;
     level = std::min(level, img.levels - 1);
     // A 3D image's slice is a layer of its 2D-array-compatible views, counted at this level.
-    layer = std::min(layer, img.view_type == VK_IMAGE_VIEW_TYPE_3D ? std::max(1u, img.depth >> level) - 1 : img.layers - 1);
+    uint32_t total_layers = img.view_type == VK_IMAGE_VIEW_TYPE_3D ? std::max(1u, img.depth >> level) : img.layers;
+    layer = std::min(layer, total_layers - 1);
     if (level == 0 && layer == 0 && img.levels == 1 && img.layers == 1 && img.view_type == VK_IMAGE_VIEW_TYPE_2D &&
         format == img.format)
         return img.view;
@@ -1053,6 +1112,19 @@ GpuImage* ensure_contents(VkCommandBuffer cb, uint64_t texture) {
             upload = false;
         }
     }
+    // If pending nvnTextureWriteTexels already overwrites the entire level-0 2D image on its first upload, skip
+    // deswizzling and uploading uninitialized guest memory first (avoids double upload + CPU deswizzle cost).
+    if (upload && !img->uploaded && !dirty && t->has_writes.load(std::memory_order_acquire) &&
+        (img->levels == 1 || img->auto_mips) && img->layers == 1 && img->depth == 1) {
+        std::lock_guard lk(objects_lock());
+        for (const auto& w : t->writes) {
+            if (w.level == 0 && w.x == 0 && w.y == 0 && w.w == t->width && w.h == t->height) {
+                img->uploaded = true;
+                upload = false;
+                break;
+            }
+        }
+    }
     film_trace(*t, upload ? "ensure: upload" : "ensure: kept", dirty, img->uploaded);
     // A texture already on the GPU that the CPU wrote part of: only those bytes go again (the glyph cache).
     if (upload) upload_texture(cb, *t, *img, img->uploaded && dirty ? dirty_lo : 0, img->uploaded && dirty ? dirty_hi : UINT64_MAX);
@@ -1074,18 +1146,48 @@ void preupload_flushed_textures(VkCommandBuffer cb) {
         return e && e[0] == '0';
     }();
     if (off) return;
-    std::vector<uint64_t> list = take_flushed_textures();
+    std::vector<uint64_t> list = take_flushed_textures(t_replay_mark);
     if (list.empty()) return;
     std::sort(list.begin(), list.end());
     list.erase(std::unique(list.begin(), list.end()), list.end());
     for (uint64_t guest : list) {
         Texture* t = get<Texture>(guest);
-        if (!t || !t->image || t->image->rendered) continue;
-        if (t->watched.load(std::memory_order_acquire)) check_linear_content(*t);
-        if (!t->dirty.load(std::memory_order_acquire) && !t->has_writes.load(std::memory_order_acquire)) continue;
-        if (GpuImage* img = ensure_contents(cb, guest); img && !img->rendered)
+        if (!t) continue;
+        const bool has_writes = t->has_writes.load(std::memory_order_acquire);
+        if (!t->image && !has_writes) continue;
+        if (t->image && t->image->rendered) continue;
+        if (t->image && t->watched.load(std::memory_order_acquire)) check_linear_content(*t);
+        if (!t->dirty.load(std::memory_order_acquire) && !has_writes) continue;
+        if (GpuImage* img = ensure_contents(cb, guest); img && !img->rendered) {
+            frame_mark_gpu_work();
             transition(cb, *img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        }
     }
+}
+
+VkImageView sampled_view_ready(VkCommandBuffer cb, const Texture& t, GpuImage& img, const ImageShape& shape,
+                               const ViewInfo* view, VkImageLayout* layout) {
+    *layout = (img.rendered && !optimal_rt_layout()) ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    static const bool pool_any = std::getenv("NX_POOL_SWIZZLE_ANY") != nullptr;
+    ViewInfo vi = view ? *view : ViewInfo{};
+    if (!vi.swizzle && !img.alpha_from_r) {
+        uint32_t s = pool_any || !view ? t.pool_swizzle.load(std::memory_order_relaxed) : 0u;
+        if (!s)
+            for (int k = 0; k < 4; k++) s |= uint32_t(std::min<uint8_t>(t.swizzle[k], 5)) << (8 * k);
+        vi.swizzle = s;
+    }
+    if (!ufloat_raw() && !img.alpha_from_r && (img.nvn_format == 0x3f || vi.format == 0x3f)) {
+        uint32_t s = vi.swizzle ? vi.swizzle : 0x05040302u;
+        for (int k = 0; k < 4; k++)
+            if ((s >> (8 * k) & 0xFF) == 5) s = (s & ~(0xFFu << (8 * k))) | (1u << (8 * k));
+        vi.swizzle = s;
+    }
+    VkImageView v = view_of(img, view_type(shape), vi);
+    if (!v) {
+        *layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        return dummy_view(cb, shape);
+    }
+    return v;
 }
 
 VkImageView sampled_view(VkCommandBuffer cb, uint64_t texture, const ImageShape& shape, const ViewInfo* view,
@@ -1098,7 +1200,7 @@ VkImageView sampled_view(VkCommandBuffer cb, uint64_t texture, const ImageShape&
                                           (unsigned long long)no_image, (unsigned long long)incompatible);
         return dummy_view(cb, shape);
     }
-    *layout = img->rendered ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    *layout = (img->rendered && !optimal_rt_layout()) ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     transition(cb, *img, *layout);
     // The swizzle belongs to the texture (its builder, or its pool view), not to the image: an image may be shared
     // with or inherited from another texture over the same memory (#36, #42), whose swizzle differs. With the

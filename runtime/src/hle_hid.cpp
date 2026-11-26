@@ -251,6 +251,12 @@ void GetNpadStatesOther(CPU& c) {
 }
 
 // MouseState {s64 sampling; s32 x, y, dx, dy, wheel dx, wheel dy; u32 buttons; u32 attributes}: no mouse.
+void GetMouseState(CPU& c) {
+    if (!c.x[0]) return;
+    std::memset(reinterpret_cast<void*>(c.x[0]), 0, 0x28);
+    st<int64_t>(c.x[0], int64_t(g_sampling));
+}
+
 void GetMouseStates(CPU& c) {
     if (int(c.x[1]) < 1) {
         c.x[0] = 0;
@@ -463,9 +469,14 @@ NX_HLE("_ZN2nn3hid13GetNpadStatesEPNS0_16NpadJoyLeftStateEiRKj", GetNpadStatesOt
 NX_HLE("_ZN2nn3hid13GetNpadStatesEPNS0_17NpadHandheldStateEiRKj", GetNpadStatesOther);
 NX_HLE("_ZN2nn3hid13GetNpadStatesEPNS0_17NpadJoyRightStateEiRKj", GetNpadStatesOther);
 NX_HLE("_ZN2nn3hid15InitializeMouseEv", noop);
+NX_HLE("_ZN2nn3hid13GetMouseStateEPNS0_10MouseStateE", GetMouseState);
 NX_HLE("_ZN2nn3hid14GetMouseStatesEPNS0_10MouseStateEi", GetMouseStates);
 NX_HLE("_ZN2nn3hid18InitializeKeyboardEv", noop);
 NX_HLE("_ZN2nn3hid16GetKeyboardStateEPNS0_13KeyboardStateE", GetKeyboardState);
+NX_HLE("_ZN2nn3hid17GetKeyboardStatesEPNS0_13KeyboardStateEi", GetMouseStates);
+NX_HLE("_ZN2nn3hid24SendKeyboardLockKeyEventENS_4util10BitFlagSetILi32ENS0_20KeyboardLockKeyEventEEE", noop);
+NX_HLE("_ZN2nn3hid20ControllerSupportArg10SetDefaultEv", noop);
+NX_HLE("_ZN2nn3hid21ShowControllerSupportERKNS0_20ControllerSupportArgE", zero);
 NX_HLE("_ZN2nn3hid14DisconnectNpadERKj", noop);
 NX_HLE("_ZN2nn3hid18SwapNpadAssignmentERKjS2_", noop);
 NX_HLE("_ZN2nn3hid30SetNpadJoyAssignmentModeSingleERKj", noop);
@@ -480,6 +491,7 @@ NX_HLE("_ZN2nn3hid22GetSixAxisSensorStatesEPNS0_18SixAxisSensorStateEiRKNS0_19Si
 // SDK 13 (Persona 5 Royal)
 NX_HLE("_ZN2nn3hid21InitializeTouchScreenEv", noop);
 NX_HLE("_ZN2nn3hid19GetTouchScreenStateILm16EEEvPNS0_16TouchScreenStateIXT_EEE", GetTouchScreenState);
+NX_HLE("_ZN2nn3hid20GetTouchScreenStatesILm16EEEiPNS0_16TouchScreenStateIXT_EEEi", zero);
 NX_HLE("_ZN2nn3hid21GetSixAxisSensorStateEPNS0_18SixAxisSensorStateERKNS0_19SixAxisSensorHandleE", GetSixAxisSensorState);
 NX_HLE("_ZN2nn3hid17StopSixAxisSensorERKNS0_19SixAxisSensorHandleE", noop);
 NX_HLE("_ZN2nn3hid34ResetSixAxisSensorFusionParametersERKNS0_19SixAxisSensorHandleE", noop);

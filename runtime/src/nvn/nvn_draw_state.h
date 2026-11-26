@@ -22,6 +22,8 @@ struct State {
     uint64_t stage_programs[kStages] = {};
     Range uniforms[kStages][18], storage[kStages][16], vertex_buffers[16];
     uint64_t textures[kStages][32] = {};  // NVN texture handles by sampler binding
+    uint64_t separate_textures[kStages][128] = {};  // NVN separate texture handles (BindSeparateTexture)
+    uint64_t separate_samplers[kStages][32] = {};   // NVN separate sampler handles (BindSeparateSampler)
     uint64_t images[kStages][16] = {};    // NVN image handles by image binding (BindImage)
     uint64_t texture_pool = 0, sampler_pool = 0;
     std::vector<VertexAttrib> attribs;
@@ -91,6 +93,8 @@ enum UploadKind : uint8_t { kUploadOther, kUploadVertex, kUploadIndex, kUploadBl
 extern UploadKind g_upload_kind;  // also: only guest buffers (not kUploadOther) go through the buffer cache
 // nvn_buffer_cache.cpp: copies of guest buffers kept across submits while their bytes stay the same.
 bool cache_upload(const uint8_t* p, uint64_t size, uint64_t padded, uint64_t align, Upload& out);
+bool cache_owns_buffer(VkBuffer buf);
+bool cache_is_unstable(const uint8_t* p);
 void cache_begin_submit();  // frees the copies retired submits read
 void cache_log();
 void dedup_reset();                                     // at each submit
@@ -98,6 +102,7 @@ void dedup_invalidate(const uint8_t* p, uint64_t size);  // guest bytes written 
 void dedup_log();
 // nvn_written.cpp: compute results within a submit (docs/nvn/GLITCH-PLAN.md G5), one copy per written guest range.
 bool written_separate();  // NX_COMPUTE_SEPARATE=1: a copy per binding, as before
+bool written_gpu_resident();  // NX_GPU_COMPUTE_BUFFERS=1: keep compute buffers GPU-resident across submits
 // A dispatch's storage binding it writes: the range's copy (made, reused or merged), kAlign aligned.
 Upload written_bind(VkCommandBuffer cb, const uint8_t* p, uint64_t size, uint64_t padded);
 // Bytes read by later work: the written copy when [p, p + size) meets one (may end the render pass), else false.
@@ -107,6 +112,7 @@ bool written_overlaps(const uint8_t* p, uint64_t size);
 // A draw's storage binding over a written region (it may write the copy): counted as written_bind calls are, so a
 // pipelined split (nvn_frames.cpp) does not copy the region back before that draw ran.
 void written_count_bind();
+bool written_clear_buffer(VkCommandBuffer cb, const uint8_t* p, uint64_t size, uint32_t value);
 bool written_indirect(VkCommandBuffer cb, const uint8_t* p);  // vkCmdDispatchIndirect when a dispatch wrote {x, y, z}
 // A draw's vertex buffers (the streams `vs` reads) and index buffer; false: its indices are not in guest memory.
 struct DrawInputs {
@@ -127,6 +133,10 @@ bool draw_slow(uint32_t what);
 // What a texture binding of the draw being replayed samples.
 struct ResolvedTexture {
     uint64_t texture = 0;  // guest NVNtexture*; 0: nothing behind the binding (the dummy)
+    const Texture* tex_obj = nullptr;  // cached Texture* from HandleSlot/get<Texture>
+    GpuImage* img = nullptr;           // cached GpuImage* when resolved in gather_textures
+    void* handle_slot = nullptr;       // HandleSlot* for static VkImageView caching
+    bool ready = false;                // sampled_ready_tex succeeded (no upload/layout change needed)
     SamplerInfo sampler;
     ViewInfo view;
     VkSampler vk_sampler = VK_NULL_HANDLE;  // sampler_for(sampler, shadow) when the handle cache has it
@@ -141,16 +151,26 @@ enum : uint32_t { kNeedBreak = 1, kSampledPending = 2 };
 uint32_t gather_textures(const std::vector<const ShaderInfo*>& shaders);
 void build_sets(VkCommandBuffer cb, const std::vector<const ShaderInfo*>& shaders, const ProgramLayout& layout);
 // vkUpdateDescriptorSets for what build_sets made, then the sets bound at `point`.
-void bind_sets(VkCommandBuffer cb, VkPipelineBindPoint point, const ProgramLayout& layout);
+void bind_sets(VkCommandBuffer cb, VkPipelineBindPoint point, const ProgramLayout& layout, bool rebind = false);
 Upload zero_stream();  // 64 zero bytes for vertex binding 15
 // draw_inputs, with 16- and 32-bit indices through dedup_upload.
 bool draw_inputs_shared(VkCommandBuffer cb, const ShaderInfo* vs, bool indexed, const Cmd& c, DrawInputs& in);
 std::vector<WriteBack>& separate_write_backs();  // NX_COMPUTE_SEPARATE=1: a write-back per binding
 void sets_begin_submit();
 void sets_log();
+uint64_t compute_max_written_bytes(const ShaderInfo* cs);  // nvn_sets.cpp
+uint64_t wb_max_bytes();                                   // nvn_written.cpp
 // nvn_draw.cpp: `img` is a target of the open pass that a draw or clear of the pass wrote.
 bool pass_wrote(const GpuImage* img);
-void written_cpu_write(const uint8_t* p, uint64_t size);       // replay-time guest writes (logged when they meet one)
+// Targets that must never be skipped during NX_FRAMESKIP: brand-new targets never rendered yet, 3D LUTs
+// (e.g. UE4's 32x32x32 color-grading LUT rendered once at stage load), cubemaps, and tiny <=64x64 state/exposure
+// targets. Skipping a one-time LUT/init pass on a frameskipped tick leaves the 3D scene permanently black.
+inline bool target_must_not_skip(const GpuImage* img) {
+    return img && (!img->rendered || img->view_type == VK_IMAGE_VIEW_TYPE_3D ||
+                   img->view_type == VK_IMAGE_VIEW_TYPE_CUBE || img->view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY ||
+                   (img->width <= 64 && img->height <= 64));
+}
+void written_cpu_write(VkCommandBuffer cb, const uint8_t* p, uint64_t size);  // replay-time guest writes
 std::vector<WriteBack> written_take();                         // one write-back per range, at the end of the submit
 void written_reset();
 void written_log();

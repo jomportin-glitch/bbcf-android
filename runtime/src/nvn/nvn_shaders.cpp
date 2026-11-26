@@ -13,8 +13,13 @@
 #include <cstring>
 
 #ifndef NX_SHADERS_STANDALONE
+#include <chrono>
+#include <filesystem>
 #include <memory>
 #include <mutex>
+#if defined(__ANDROID__)
+#include <dlfcn.h>
+#endif
 
 #include <nx/runtime.h>
 
@@ -186,6 +191,7 @@ const char* source_name(NvnSource s) {
     case NvnSource::SamplerBinding: return "sampler binding";
     case NvnSource::ImageBinding: return "image binding";
     case NvnSource::HandleInUniform: return "handle in uniform block";
+    case NvnSource::SeparateBinding: return "separate texture/sampler";
     default: return "unknown";
     }
 }
@@ -224,12 +230,190 @@ struct Cache {
     std::unordered_map<std::string, std::unique_ptr<ShaderInfo>> by_hash;  // null: no usable .spv (logged once)
     std::unordered_map<std::string, std::string> resources;                // results.tsv, hash -> resources
     bool resources_loaded = false;
+    uint64_t jit_count = 0;
 };
 
 Cache& cache() {
     static Cache c;
     return c;
 }
+
+bool jit_enabled() {
+#if defined(__ANDROID__)
+    static const bool on = [] {
+        const char* e = std::getenv("NX_JIT_SHADERS");
+        return e && e[0] == '1';
+    }();
+    return on;
+#else
+    return false;
+#endif
+}
+
+#if defined(__ANDROID__)
+bool write_whole(const std::string& path, const void* data, size_t n) {
+    FILE* f = plat::fopen_utf8(path, "wb");
+    if (!f) return false;
+    bool ok = n == 0 || std::fwrite(data, 1, n, f) == n;
+    if (std::fclose(f) != 0) ok = false;
+    return ok;
+}
+
+std::vector<std::string_view> split_tabs(std::string_view line) {
+    std::vector<std::string_view> cols;
+    for (size_t start = 0;;) {
+        size_t tab = line.find('\t', start);
+        cols.push_back(line.substr(start, tab == std::string_view::npos ? std::string_view::npos : tab - start));
+        if (tab == std::string_view::npos) break;
+        start = tab + 1;
+    }
+    return cols;
+}
+
+// Translates one missed Maxwell shader stage on-device via libspirvharness.so and persists <hash>.spv + results.tsv.
+bool jit_translate_shader(const std::string& dir, const std::string& hash, const std::vector<uint8_t>& code,
+                          const std::vector<uint8_t>& ctrl, const ShaderControl& sc, std::string& out_bytes,
+                          std::string& out_resources) {
+    namespace fs = std::filesystem;
+    static std::mutex jit_lock;
+    static uint64_t translated_total = 0;
+    std::lock_guard jlk(jit_lock);
+
+    // Another thread may have translated this hash while we waited on jit_lock.
+    if (read_whole(dir + hash + ".spv", out_bytes) && out_bytes.size() % 4 == 0 && !out_bytes.empty()) {
+        std::string all_res;
+        if (read_whole(dir + "results.tsv", all_res)) {
+            std::unordered_map<std::string, std::string> tmp;
+            parse_results_tsv(all_res, tmp);
+            if (auto it = tmp.find(hash); it != tmp.end()) out_resources = std::move(it->second);
+        }
+        return true;
+    }
+
+    using HarnessMain = int (*)(int, const char**);
+    static HarnessMain harness = []() -> HarnessMain {
+        void* lib = dlopen("libspirvharness.so", RTLD_NOW);
+        if (!lib) {
+            log("nvn: jit: cannot load libspirvharness.so (%s)", dlerror());
+            return nullptr;
+        }
+        auto fn = reinterpret_cast<HarnessMain>(dlsym(lib, "spirv_harness_main"));
+        if (!fn) log("nvn: jit: spirv_harness_main missing from libspirvharness.so");
+        return fn;
+    }();
+    if (!harness) return false;
+
+    std::error_code ec;
+    const std::string in_root = dir + ".jit_in";
+    const std::string in_sub = in_root + "/s";
+    const std::string out_root = dir + ".jit_out";
+    fs::remove_all(fs::u8path(in_root), ec);
+    fs::remove_all(fs::u8path(out_root), ec);
+    plat::make_dirs(in_sub);
+    plat::make_dirs(out_root);
+
+    const std::string code_file = "code_" + hash + ".bin";
+    const std::string ctrl_file = "ctrl_" + hash + ".bin";
+    if (!write_whole(in_sub + "/" + code_file, code.data(), code.size()) ||
+        !write_whole(in_sub + "/" + ctrl_file, ctrl.data(), ctrl.size())) {
+        log("nvn: jit %s: failed to write temp input files", hash.c_str());
+        return false;
+    }
+
+    char manifest[512];
+    std::snprintf(manifest, sizeof manifest,
+                  "id\tstage\tcode_off\tcode_size\tctrl_off\tctrl_size\tprogram_start\tprogram_bytes\tconst_off\tconst_size\t"
+                  "code_sha1_16\tcode_file\tctrl_file\n"
+                  "jit\tunknown\t0x0\t0x%x\t0x0\t0x%zx\t0x%x\t0x%x\t0x%x\t0x%x\t%s\t%s\t%s\n",
+                  sc.code_size, ctrl.size(), sc.program_start, sc.program_size, sc.const_offset, sc.const_size,
+                  hash.c_str(), code_file.c_str(), ctrl_file.c_str());
+    if (!write_whole(in_sub + "/manifest.tsv", manifest, std::strlen(manifest))) {
+        log("nvn: jit %s: failed to write temp manifest", hash.c_str());
+        return false;
+    }
+
+    auto t0 = std::chrono::steady_clock::now();
+    const char* args[] = {"--batch", in_root.c_str(), "--out", out_root.c_str(), "--jobs", "1", "--no-val"};
+    int rc = harness(int(sizeof args / sizeof args[0]), args);
+    double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+
+    std::string spv_tmp = out_root + "/" + hash + ".spv";
+    std::string spv_dst = dir + hash + ".spv";
+    bool ok = (rc == 0) && read_whole(spv_tmp, out_bytes) && out_bytes.size() % 4 == 0 && !out_bytes.empty();
+    // Retry once on cold-start if the harness returned 0 without flushing the output file yet.
+    if (!ok && rc == 0) {
+        rc = harness(int(sizeof args / sizeof args[0]), args);
+        ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        ok = (rc == 0) && read_whole(spv_tmp, out_bytes) && out_bytes.size() % 4 == 0 && !out_bytes.empty();
+    }
+
+    std::string res_text, status = "?", err_msg, stage_s = "?", out_row;
+    if (read_whole(out_root + "/results.tsv", res_text)) {
+        std::string_view sv(res_text);
+        bool first = true;
+        while (!sv.empty()) {
+            size_t nl = sv.find('\n');
+            std::string_view line = sv.substr(0, nl);
+            sv = nl == std::string_view::npos ? std::string_view{} : sv.substr(nl + 1);
+            if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+            if (first) {
+                first = false;
+                continue;
+            }
+            auto cols = split_tabs(line);
+            if (cols.size() >= 10 && cols[0] == hash) {
+                stage_s.assign(cols[2]);
+                status.assign(cols[4]);
+                out_resources.assign(cols[7]);
+                err_msg.assign(cols[9]);
+                out_row.assign(line);
+                break;
+            }
+        }
+    }
+
+    if (ok) {
+        fs::rename(fs::u8path(spv_tmp), fs::u8path(spv_dst), ec);
+        if (ec) {
+            ok = write_whole(spv_dst, out_bytes.data(), out_bytes.size());
+        }
+        if (ok && !out_row.empty()) {
+            const std::string tsv_path = dir + "results.tsv";
+            FILE* rf = plat::fopen_utf8(tsv_path, "rb");
+            bool need_hdr = true;
+            if (rf) {
+                plat::fseek64(rf, 0, SEEK_END);
+                need_hdr = plat::ftell64(rf) <= 0;
+                std::fclose(rf);
+            }
+            if (FILE* af = plat::fopen_utf8(tsv_path, "ab")) {
+                if (need_hdr) {
+                    static const char kHdr[] =
+                        "hash\tgroup\tstage\tstages_using\tstatus\tms\tspv_bytes\tresources\ttranslator_messages\t"
+                        "error\tdraw_time_queries\n";
+                    std::fwrite(kHdr, 1, sizeof(kHdr) - 1, af);
+                }
+                std::fwrite(out_row.data(), 1, out_row.size(), af);
+                std::fwrite("\n", 1, 1, af);
+                std::fclose(af);
+            }
+        }
+    }
+    fs::remove_all(fs::u8path(in_root), ec);
+    fs::remove_all(fs::u8path(out_root), ec);
+
+    if (!ok) {
+        log("nvn: jit %s failed (rc=%d, stage=%s, status=%s, bytes=%zu, %.1f ms): %s [row=%s]", hash.c_str(), rc,
+            stage_s.c_str(), status.c_str(), out_bytes.size(), ms, err_msg.c_str(), out_row.c_str());
+    } else {
+        translated_total++;
+        if (translated_total <= 20 || translated_total % 25 == 0)
+            log("nvn: jit #%llu %s (%s, %zu B) in %.1f ms", (unsigned long long)translated_total, hash.c_str(),
+                stage_s.c_str(), out_bytes.size(), ms);
+    }
+    return ok;
+}
+#endif
 
 }  // namespace
 
@@ -253,7 +437,7 @@ const ShaderInfo* shader_for(uint64_t code_host, uint64_t control) {
     std::string hash = shader_hash(code, c.code_size);
 
     Cache& k = cache();
-    std::lock_guard lk(k.lock);
+    std::unique_lock lk(k.lock);
     if (auto it = k.by_hash.find(hash); it != k.by_hash.end()) return it->second.get();
     std::string dir = plat::data_root() + "/spirv/";
     if (!k.resources_loaded) {
@@ -261,12 +445,31 @@ const ShaderInfo* shader_for(uint64_t code_host, uint64_t control) {
         std::string text;
         if (read_whole(dir + "results.tsv", text))
             log("nvn: %zu shader records from %sresults.tsv", parse_results_tsv(text, k.resources), dir.c_str());
+        else if (jit_enabled())
+            log("nvn: jit shader cache ready at %s", dir.c_str());
         else
             log("nvn: no %sresults.tsv: storage buffers of translated shaders cannot be bound", dir.c_str());
     }
-    std::unique_ptr<ShaderInfo>& slot = k.by_hash[hash];
     std::string bytes;
-    if (!read_whole(dir + hash + ".spv", bytes) || bytes.size() % 4 || bytes.empty()) {
+    bool have_spv = read_whole(dir + hash + ".spv", bytes) && (bytes.size() % 4 == 0) && !bytes.empty();
+#if defined(__ANDROID__)
+    if (!have_spv && jit_enabled()) {
+        std::vector<uint8_t> code_copy(code, code + c.code_size);
+        std::vector<uint8_t> ctrl_copy(ctrl, ctrl + 0x880);
+        lk.unlock();
+        std::string jit_res;
+        bool translated = jit_translate_shader(dir, hash, code_copy, ctrl_copy, c, bytes, jit_res);
+        lk.lock();
+        if (auto it = k.by_hash.find(hash); it != k.by_hash.end()) return it->second.get();
+        if (translated) {
+            have_spv = true;
+            k.jit_count++;
+            if (!jit_res.empty()) k.resources[hash] = jit_res;
+        }
+    }
+#endif
+    std::unique_ptr<ShaderInfo>& slot = k.by_hash[hash];
+    if (!have_spv) {
         log("nvn: shader %s (code %#x bytes, control %llx): no %s%s.spv", hash.c_str(), c.code_size,
             (unsigned long long)control, dir.c_str(), hash.c_str());
         if (std::getenv("NX_DUMP_SHADER_MISSES")) {  // for translating shaders the offline inventory missed

@@ -67,9 +67,51 @@ ServiceRegistrar r_pctl_s("pctl:s", [] { return make("pctl:s", pctl); });
 ServiceRegistrar r_pctl_a("pctl:a", [] { return make("pctl:a", pctl); });
 ServiceRegistrar r_pctl_r("pctl:r", [] { return make("pctl:r", pctl); });
 
+static uint64_t read_uleb128(const uint8_t*& p, const uint8_t* end) {
+    uint64_t v = 0;
+    for (int shift = 0; p < end && shift < 64; shift += 7) {
+        uint8_t b = *p++;
+        v |= uint64_t(b & 0x7fu) << shift;
+        if (!(b & 0x80u)) break;
+    }
+    return v;
+}
+
 ServiceRegistrar r_lm("lm", [] {
     return make("lm", [](Service& s) {
-        s.cmds[0] = [](IpcCtx& c) { c.push_object(make("ILogger")); return 0u; };  // OpenLogger
+        s.cmds[0] = [](IpcCtx& c) {  // OpenLogger
+            c.push_object(make("ILogger", [](Service& l) {
+                l.cmds[0] = [](IpcCtx& lc) {  // Log
+                    auto b = lc.in_buf(0);
+                    if (!b.addr || b.size < 24) return 0u;
+                    const uint8_t* raw = reinterpret_cast<const uint8_t*>(b.addr);
+                    uint32_t payload_sz = 0;
+                    std::memcpy(&payload_sz, raw + 20, 4);
+                    const uint8_t* p = raw + 24;
+                    const uint8_t* end = raw + std::min<size_t>(b.size, 24u + size_t(payload_sz));
+                    std::string msg, file, func, mod;
+                    uint32_t line = 0;
+                    while (p < end) {
+                        uint64_t key = read_uleb128(p, end);
+                        uint64_t sz = read_uleb128(p, end);
+                        if (sz > size_t(end - p)) break;
+                        if (key == 2) msg.assign(reinterpret_cast<const char*>(p), size_t(sz));
+                        else if (key == 3 && sz >= 4) std::memcpy(&line, p, 4);
+                        else if (key == 4) file.assign(reinterpret_cast<const char*>(p), size_t(sz));
+                        else if (key == 5) func.assign(reinterpret_cast<const char*>(p), size_t(sz));
+                        else if (key == 6) mod.assign(reinterpret_cast<const char*>(p), size_t(sz));
+                        p += sz;
+                    }
+                    while (!msg.empty() && (msg.back() == '\n' || msg.back() == '\r')) msg.pop_back();
+                    if (!msg.empty())
+                        log("[lm %s:%u %s] %s", file.empty() ? mod.c_str() : file.c_str(), line, func.c_str(),
+                            msg.c_str());
+                    return 0u;
+                };
+                l.cmds[1] = [](IpcCtx&) { return 0u; };  // SetDestination
+            }));
+            return 0u;
+        };
     });
 });
 
@@ -161,6 +203,15 @@ void AocList(CPU& c) {  // int ListAddOnContent(int* outIndices, int offset, int
 }
 void AocBaseId(CPU& c) { c.x[0] = aoc_base_id_for(0); }
 void AocBaseIdApp(CPU& c) { c.x[0] = aoc_base_id_for(c.x[0]); }
+void AocListChangedEvent(CPU& c) {
+    if (!c.x[0]) return;
+    static const uint64_t create = find_symbol("_ZN2nn2os17CreateSystemEventEPNS0_15SystemEventTypeENS0_14EventClearModeEb");
+    if (create) {
+        c.x[1] = 0;  // EventClearMode_AutoClear
+        c.x[2] = 0;  // interProcess = false
+        call(c, create);
+    }
+}
 
 // friend:u (P4AU asks it for its play-history key at boot, and for the notification event): no friends, nothing to
 // notify. IFriendService's unknown commands succeed with no output.
@@ -522,8 +573,16 @@ NX_HLE("_ZN2nn3aoc16ListAddOnContentEPiii", AocList);
 NX_HLE("_ZN2nn3aoc16ListAddOnContentEPiiiNS_13ApplicationIdE", AocList);
 NX_HLE("_ZN2nn3aoc21GetAddOnContentBaseIdEv", AocBaseId);
 NX_HLE("_ZN2nn3aoc21GetAddOnContentBaseIdENS_13ApplicationIdE", AocBaseIdApp);
+NX_HLE("_ZN2nn3aoc31GetAddOnContentListChangedEventEPNS_2os11SystemEventE", AocListChangedEvent);
+NX_HLE("_ZN2nn3aoc37GetAddOnContentListChangedEventLegacyEPNS_2os11SystemEventE", AocListChangedEvent);
 NX_HLE("_ZN2nn3aoc19PrepareAddOnContentEi", AocNoop);
 NX_HLE("_ZN2nn3aoc19PrepareAddOnContentEiNS_13ApplicationIdE", AocNoop);
+NX_HLE("_ZN2nn3aoc28CheckAddOnContentMountStatusEv", AocNoop);
+NX_HLE("_ZN2nn3aoc23NotifyMountAddOnContentENS_3ncm6DataIdE", AocNoop);
+NX_HLE("_ZN2nn3aoc25NotifyUnmountAddOnContentENS_3ncm6DataIdE", AocNoop);
+NX_HLE("_ZN2nn3aoc29IsAddOnContentMountedForDebugENS_3ncm6DataIdE", AocNoop);
+NX_HLE("_ZN2nn3aoc25ShowAddOnContentLostErrorEPKii", AocNoop);
+NX_HLE("_ZN2nn3aoc56SetRequiredAddOnContentsOnContentsAvailabilityTransitionENS_4SpanIKiEE", AocNoop);
 
 }  // namespace
 

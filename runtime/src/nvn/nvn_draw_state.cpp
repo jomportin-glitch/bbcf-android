@@ -71,6 +71,31 @@ void draw_command(VkCommandBuffer cb, const Cmd& c, const CmdList& list, const T
         case Cmd::BindTexture:
             if (c.i[0] >= 0 && c.i[0] < kStages && c.i[1] >= 0 && c.i[1] < 32) s.textures[c.i[0]][c.i[1]] = c.a[0];
             break;
+        case Cmd::BindSeparateTexture:
+            if (c.i[0] >= 0 && c.i[0] < kStages && c.i[1] >= 0 && c.i[1] < 128)
+                s.separate_textures[c.i[0]][c.i[1]] = c.a[0];
+            break;
+        case Cmd::BindSeparateSampler:
+            if (c.i[0] >= 0 && c.i[0] < kStages && c.i[1] >= 0 && c.i[1] < 32)
+                s.separate_samplers[c.i[0]][c.i[1]] = c.a[0];
+            break;
+        case Cmd::ClearBuffer: {
+            uint64_t pool_off = 0;
+            if (MemoryPool* mp = pool_at_gpu(c.a[0], &pool_off); mp && pool_off < mp->size) {
+                if (uint8_t* p = const_cast<uint8_t*>(guest_bytes(c.a[0]))) {
+                    uint64_t sz = std::min<uint64_t>(c.a[1], mp->size - pool_off);
+                    uint32_t val = c.n;
+                    if (val == 0) {
+                        std::memset(p, 0, sz);
+                    } else {
+                        for (uint64_t off = 0; off + 4 <= sz; off += 4) std::memcpy(p + off, &val, 4);
+                    }
+                    dedup_invalidate(p, sz);
+                    if (!written_clear_buffer(cb, p, sz, val)) written_cpu_write(cb, p, sz);
+                }
+            }
+            break;
+        }
         case Cmd::BindVertexBuffer:
             if (c.i[0] >= 0 && c.i[0] < 16) s.vertex_buffers[c.i[0]] = {c.a[0], c.a[1]};
             break;
@@ -123,7 +148,7 @@ void draw_command(VkCommandBuffer cb, const Cmd& c, const CmdList& list, const T
                 if (uint8_t* p = const_cast<uint8_t*>(guest_bytes(c.a[0] + off))) {
                     std::memcpy(p, list.blobs[c.blob].data(), list.blobs[c.blob].size());
                     dedup_invalidate(p, list.blobs[c.blob].size());
-                    written_cpu_write(p, list.blobs[c.blob].size());
+                    written_cpu_write(cb, p, list.blobs[c.blob].size());
                 }
             break;
         }
@@ -140,7 +165,7 @@ void draw_command(VkCommandBuffer cb, const Cmd& c, const CmdList& list, const T
                 uint64_t v[2] = {++reports, fake ? submit_start_ns() : plat::monotonic_ns()};
                 std::memcpy(p, v, sizeof v);
                 dedup_invalidate(p, sizeof v);
-                written_cpu_write(p, sizeof v);
+                written_cpu_write(cb, p, sizeof v);
             }
             break;
         }

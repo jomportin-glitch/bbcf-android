@@ -77,6 +77,7 @@ void replay_list(VkCommandBuffer cb, Targets& st, const CmdList& list, int depth
                 break;
             case Cmd::CopyTextureToTexture:
                 draw_end_rendering(cb, 5);
+                frame_mark_gpu_work();
                 if (gpu_profile_on()) gpu_profile_mark(cb, "texture copies");
                 replay_copy(cb, c, list);
                 if (gpu_profile_on()) gpu_profile_mark(cb, "outside passes (clears, uploads, copies)");
@@ -84,16 +85,20 @@ void replay_list(VkCommandBuffer cb, Targets& st, const CmdList& list, int depth
             case Cmd::CopyBufferToTexture:
             case Cmd::ClearTexture:
                 draw_end_rendering(cb, 5);
+                frame_mark_gpu_work();
                 if (c.op == Cmd::CopyBufferToTexture)
                     replay_buffer_copy(cb, c, list);
                 else
                     replay_clear_texture(cb, c, list);
                 break;
-            default:
+            default: {
+                uint64_t dispatches_before = replay::g_stats.dispatches;
                 draw_command(cb, c, list, st);
                 // NX_PIPELINED: after the submit's last dispatch the rest goes into a second command buffer.
-                if (c.op == Cmd::DispatchCompute) cb = frame_after_dispatch(cb);
+                if (c.op == Cmd::DispatchCompute && replay::g_stats.dispatches > dispatches_before)
+                    cb = frame_after_dispatch(cb);
                 break;
+            }
         }
     }
 }

@@ -58,7 +58,7 @@ static_assert(offsetof(CPU, x) == 0 && offsetof(CPU, v) == 256 && offsetof(CPU, 
 
 constexpr uint64_t kMagic = 0x314B4C425F45434Eull;  // "NCE_BLK1"
 constexpr uint64_t kThunkExtra = 0x10000;  // after the thunk stubs: their copy of the common code
-constexpr uint64_t kRegionSize = 0x40000;  // stubs next to each module
+constexpr uint64_t kRegionSize = 0x400000;  // stubs next to each module (4 MiB for large UE4 binaries)
 
 }  // namespace
 

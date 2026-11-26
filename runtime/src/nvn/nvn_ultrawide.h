@@ -22,6 +22,18 @@ bool uw_crop(int32_t crop[4]);            // nvnWindowSetCrop's rect widened whe
 extern bool g_uw_wide;
 // A guest viewport/scissor span on a widened target: x and width scaled by k, kept inside `extent_w`.
 void uw_span(int32_t& x, int32_t& w, uint32_t extent_w);
+
+// Uniform render-target resolution downscaling (NX_RENDER_RES=540p/480p/360p or NX_RENDER_SCALE=<0.5..1.0>) for
+// games like UE4 that ignore svc_am display resolution queries and allocate fixed 1280x720 targets in handheld mode.
+float res_scale_factor();  // < 1.0 when active, 1.0 when off
+float bloom_scale_factor();  // NX_BLOOM_SCALE or NX_HALF_BLOOM=1: scale for offscreen bloom/emissive RTs
+inline bool half_bloom_on() { return bloom_scale_factor() < 0.999f; }
+inline bool res_scale_on() { return res_scale_factor() < 0.999f; }
+inline bool any_res_scale_on() { return res_scale_on() || half_bloom_on(); }
+bool res_scale_texture(Texture& t);
+bool res_scale_crop(int32_t crop[4]);
+extern float g_res_scale_target;  // active draw's target scale (1.0 when unscaled)
+void res_scale_span(int32_t& x, int32_t& w, float s, uint32_t extent);
 void uw_cameras(uint64_t present);     // camera aspect patch (called at each present)
 void uw_scan(uint64_t present);        // NX_UW_SCAN debug
 void uw_ui_vertex_shader(const ShaderInfo* vs);  // learned: drew into a UI layer target

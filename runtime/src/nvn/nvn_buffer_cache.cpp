@@ -34,16 +34,19 @@ namespace {
 constexpr uint64_t kBlock = 16ull << 20;  // bytes per memory block
 constexpr uint64_t kAlign = 256;          // every copy: the largest buffer offset alignment Vulkan allows
 constexpr uint64_t kMaxCopy = 4ull << 20; // larger ranges stay in the ring (one copy per submit)
-constexpr uint64_t kStaleSubmits = 600;   // a copy no submit bound for this long is freed (~200 frames)
+constexpr uint64_t kStaleSubmits = 1200;  // a copy no submit bound for this long is freed (~200+ frames)
 constexpr uint32_t kStableSeen = 2;       // the same bytes this many times in a row before they get a copy here
-constexpr uint64_t kSeenGap = 6;          // "in a row": at most this many submits apart (P5R: 3 submits a frame)
+constexpr uint64_t kSeenGap = 24;         // "in a row": handles multi-submit frameskip gaps cleanly
 constexpr uint32_t kClasses = 15;         // copy sizes 256 B << class, up to 4 MB
 
 struct Block {
     VkBuffer buffer = VK_NULL_HANDLE;
     VkDeviceMemory memory = VK_NULL_HANDLE;
     uint8_t* ptr = nullptr;
-    uint64_t used = 0;  // carved so far (bump), in size-class slots
+    uint64_t used = 0;        // carved so far (bump), in size-class slots
+    uint64_t live_bytes = 0;  // bytes currently held by live or in-flight retired entries
+    uint32_t live = 0;        // count of live + in-flight retired slots from this block
+    bool draining = false;    // evicting sparse block so its space can be reused by other size classes
 };
 std::vector<Block> g_blocks;
 struct Slot {
@@ -56,7 +59,9 @@ std::vector<Slot> g_free[kClasses];  // free slots per size class
 struct Seen {
     uint64_t size = 0, hash = 0;
     uint32_t count = 0;
-    uint64_t submit = 0;  // g_submits when last seen
+    uint32_t misses = 0;      // consecutive hash changes at this address/size
+    uint64_t submit = 0;      // g_submits when last seen
+    uint64_t skip_until = 0;  // cooldown: skip hashing dynamic addresses until g_submits >= skip_until
 };
 std::unordered_map<const uint8_t*, Seen> g_seen;
 
@@ -65,8 +70,8 @@ struct Entry {
     uint32_t block = 0;
     uint64_t offset = 0;
     uint32_t size_class = 0;  // the allocation: one slot of that class
-    uint64_t serial = 0;             // the last submit that bound it (frees wait for it to retire)
-    uint64_t seen = 0;               // g_submits then (copies unbound for kStaleSubmits are freed)
+    uint64_t serial = 0;      // the last submit that bound it (frees wait for it to retire)
+    uint64_t seen = 0;        // g_submits then (copies unbound for kStaleSubmits are freed)
 };
 std::unordered_map<const uint8_t*, Entry> g_entries;
 
@@ -152,20 +157,72 @@ void evict_stale() {
         }
 }
 
-// A slot of class c: a freed one, else carved from the last block (a new block when it is full).
+// A slot of class c: a freed one (not in a draining block), else carved from any block with room (or a new block).
 bool alloc(uint32_t c, Slot& out) {
-    if (!g_free[c].empty()) {
+    const uint64_t bytes = class_bytes(c);
+    while (!g_free[c].empty()) {
         out = g_free[c].back();
         g_free[c].pop_back();
-        return true;
+        if (!g_blocks[out.block].draining) {
+            g_blocks[out.block].live++;
+            g_blocks[out.block].live_bytes += bytes;
+            return true;
+        }
     }
-    const uint64_t bytes = class_bytes(c);
-    if (g_blocks.empty() || g_blocks.back().used + bytes > kBlock)
-        if (!add_block()) return false;
+    for (uint32_t i = 0; i < g_blocks.size(); i++) {
+        Block& b = g_blocks[i];
+        if (!b.draining && b.used + bytes <= kBlock) {
+            out = {i, b.used};
+            b.used += bytes;
+            b.live++;
+            b.live_bytes += bytes;
+            return true;
+        }
+    }
+    if (!add_block()) return false;
     Block& b = g_blocks.back();
     out = {uint32_t(g_blocks.size() - 1), b.used};
     b.used += bytes;
+    b.live++;
+    b.live_bytes += bytes;
     return true;
+}
+
+// Reclaim the sparsest full block when cross-size-class fragmentation fills the budget with dead free-list slots.
+void reclaim_fragmented_block() {
+    static uint64_t last_reclaim = 0;
+    if (last_reclaim + 4 > g_submits) return;
+    uint32_t victim = UINT32_MAX;
+    uint64_t best_bytes = kBlock / 4;
+    for (uint32_t i = 0; i < g_blocks.size(); i++) {
+        const Block& b = g_blocks[i];
+        if (!b.draining && b.used >= kBlock / 2 && b.live_bytes < best_bytes) {
+            best_bytes = b.live_bytes;
+            victim = i;
+        }
+    }
+    if (victim == UINT32_MAX) return;
+    last_reclaim = g_submits;
+    g_blocks[victim].draining = true;
+    for (auto it = g_entries.begin(); it != g_entries.end();) {
+        if (it->second.block == victim) {
+            retire(it->second);
+            g_stats_cache.evicted++;
+            it = g_entries.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    // If the block already had zero live entries (all trapped in other classes' free lists), reset immediately.
+    if (g_blocks[victim].live == 0) {
+        for (uint32_t cl = 0; cl < kClasses; cl++) {
+            auto& fv = g_free[cl];
+            fv.erase(std::remove_if(fv.begin(), fv.end(), [&](const Slot& s) { return s.block == victim; }), fv.end());
+        }
+        g_blocks[victim].used = 0;
+        g_blocks[victim].live_bytes = 0;
+        g_blocks[victim].draining = false;
+    }
 }
 
 }  // namespace
@@ -174,14 +231,35 @@ void cache_begin_submit() {
     if (!on()) return;
     const uint64_t done = async_gpu() ? frame_completed() : UINT64_MAX;  // synchronous: every submit was waited for
     size_t kept = 0;
+    bool any_empty = false;
     for (const Retired& r : g_retired)
         if (r.serial <= done) {
-            g_free[r.size_class].push_back(r.slot);
-            g_used -= class_bytes(r.size_class);
+            const uint64_t bytes = class_bytes(r.size_class);
+            Block& b = g_blocks[r.slot.block];
+            if (!b.draining) g_free[r.size_class].push_back(r.slot);
+            g_used -= bytes;
+            if (b.live_bytes >= bytes) b.live_bytes -= bytes;
+            else b.live_bytes = 0;
+            if (b.live > 0 && --b.live == 0) any_empty = true;
         } else {
             g_retired[kept++] = r;
         }
     g_retired.resize(kept);
+    if (any_empty) {
+        for (uint32_t i = 0; i < g_blocks.size(); i++) {
+            Block& b = g_blocks[i];
+            if (b.live == 0 && (b.used > 0 || b.draining)) {
+                for (uint32_t cl = 0; cl < kClasses; cl++) {
+                    auto& fv = g_free[cl];
+                    fv.erase(std::remove_if(fv.begin(), fv.end(), [&](const Slot& s) { return s.block == i; }),
+                             fv.end());
+                }
+                b.used = 0;
+                b.live_bytes = 0;
+                b.draining = false;
+            }
+        }
+    }
     if (++g_submits % 64 == 0) {
         evict_stale();
         for (auto it = g_seen.begin(); it != g_seen.end();)  // candidates not seen lately
@@ -189,39 +267,82 @@ void cache_begin_submit() {
     }
 }
 
+bool cache_owns_buffer(VkBuffer buf) {
+    if (!buf) return false;
+    for (const Block& b : g_blocks)
+        if (b.buffer == buf) return true;
+    return false;
+}
+
+bool cache_is_unstable(const uint8_t* p) {
+    if (!on() || !p) return false;
+    auto sit = g_seen.find(p);
+    return sit != g_seen.end() && sit->second.misses >= 3;
+}
+
 bool cache_upload(const uint8_t* p, uint64_t size, uint64_t padded, uint64_t align, Upload& out) {
     if (!on() || !p || !size || padded > kMaxCopy || align > kAlign) return false;
-    const uint64_t t0 = plat::monotonic_ns();
-    uint64_t h = hash_memory(p, size);  // whole 8-byte words: the last size % 8 bytes go in here
-    for (uint64_t k = size & ~7ull; k < size; k++) h = (h ^ p[k]) * 0x100000001B3ull;
-    g_stats_cache.hash_ns += plat::monotonic_ns() - t0;
-    const uint64_t serial = frame_recording_serial();
     auto it = g_entries.find(p);
+    if (it == g_entries.end()) {
+        if (auto sit = g_seen.find(p);
+            sit != g_seen.end() && sit->second.size == size && g_submits < sit->second.skip_until) {
+            sit->second.submit = g_submits;
+            g_stats_cache.unstable++;
+            return false;
+        }
+    }
+    auto hash_range = [&](uint64_t bytes) -> uint64_t {
+        const uint64_t t0 = plat::monotonic_ns();
+        uint64_t h = hash_memory(p, bytes);  // whole 8-byte words: the last bytes % 8 go in here
+        for (uint64_t k = bytes & ~7ull; k < bytes; k++) h = (h ^ p[k]) * 0x100000001B3ull;
+        g_stats_cache.hash_ns += plat::monotonic_ns() - t0;
+        return h;
+    };
+    const uint64_t serial = frame_recording_serial();
     if (it != g_entries.end()) {
         Entry& e = it->second;
-        if (e.size == size && e.padded == padded && e.hash == h) {
-            // NX_BUFFER_CACHE_VERIFY=1: every hit compared with the guest bytes (slow: the copy is uncached memory).
-            static const bool verify = std::getenv("NX_BUFFER_CACHE_VERIFY") != nullptr;
-            if (verify && std::memcmp(g_blocks[e.block].ptr + e.offset, p, size) != 0) {
-                static int said = 0;
-                if (said++ < 20) log("nvn: buffer cache: a hit differs from the guest bytes (%llu bytes at %p)",
-                                     (unsigned long long)size, (const void*)p);
-                g_stats_cache.wrong++;
+        if (e.size == size && e.padded == padded) {
+            uint64_t eh = hash_range(e.size);
+            if (e.hash == eh) {
+                // NX_BUFFER_CACHE_VERIFY=1: every hit compared with the guest bytes (slow: the copy is uncached memory).
+                static const bool verify = std::getenv("NX_BUFFER_CACHE_VERIFY") != nullptr;
+                if (verify && std::memcmp(g_blocks[e.block].ptr + e.offset, p, size) != 0) {
+                    static int said = 0;
+                    if (said++ < 20) log("nvn: buffer cache: a hit differs from the guest bytes (%llu bytes at %p)",
+                                         (unsigned long long)size, (const void*)p);
+                    g_stats_cache.wrong++;
+                }
+                e.serial = std::max(e.serial, serial), e.seen = g_submits;
+                g_stats_cache.hits++, g_stats_cache.hit_bytes += padded;
+                out = {g_blocks[e.block].buffer, e.offset, g_blocks[e.block].ptr + e.offset};
+                return true;
             }
-            e.serial = std::max(e.serial, serial), e.seen = g_submits;
-            g_stats_cache.hits++, g_stats_cache.hit_bytes += padded;
-            out = {g_blocks[e.block].buffer, e.offset, g_blocks[e.block].ptr + e.offset};
-            return true;
         }
         retire(e);  // read by the submits up to e.serial: freed after them
         g_entries.erase(it);
     }
+    const uint64_t h = hash_range(size);
     // Not cached: a copy here only once the bytes stayed the same for kStableSeen submits in a row.
     Seen& seen = g_seen[p];
-    if (seen.size == size && seen.hash == h && seen.submit + kSeenGap >= g_submits)
+    if (seen.size == size && seen.hash == h && seen.submit + kSeenGap >= g_submits && seen.skip_until == 0) {
         seen.count++;
-    else
+        seen.misses = 0;
+    } else if (seen.size == size && seen.skip_until != 0) {
+        // First probe after cooldown: record fresh baseline so the next submit can confirm stability.
         seen.count = 1;
+        seen.skip_until = 0;
+    } else if (seen.size == size && seen.submit + kSeenGap >= g_submits) {
+        seen.count = 1;
+        seen.misses++;
+        if (seen.misses >= 2) {
+            uint32_t shift = std::min(seen.misses - 2, 7u);
+            seen.skip_until = g_submits + (4ull << shift);  // 4, 8, 16, 32, 64, 128, 256, 512 submits
+        }
+    } else {
+        seen.count = 1;
+        seen.misses = 0;
+        seen.skip_until = 0;
+    }
     seen.size = size, seen.hash = h, seen.submit = g_submits;
     if (seen.count < kStableSeen) {
         g_stats_cache.unstable++;
@@ -230,9 +351,14 @@ bool cache_upload(const uint8_t* p, uint64_t size, uint64_t padded, uint64_t ali
     const uint32_t c = size_class(padded);
     Slot slot;
     if (c >= kClasses || !alloc(c, slot)) {
+        if (c < kClasses) {
+            reclaim_fragmented_block();
+            if (alloc(c, slot)) goto got_slot;
+        }
         g_stats_cache.full++;
         return false;  // the ring then, as before
     }
+got_slot:
     g_seen.erase(p);
     g_used += class_bytes(c);
     uint8_t* dst = g_blocks[slot.block].ptr + slot.offset;

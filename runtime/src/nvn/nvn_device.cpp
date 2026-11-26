@@ -76,14 +76,14 @@ const std::map<uint32_t, int32_t> kDeviceInfo = {
     {55, 0x800},  // provisional: the driver reads [dev+0xac]
     {56, 0x20},  // NVN_DEVICE_INFO_LINEAR_TEXTURE_STRIDE_ALIGNMENT (32 bytes on Tegra X1; 0 broke nn::gfx stride rounding)
     {57, 0x80},
-    {58, 0x0},  // provisional: the driver reads [dev+0xc8]
-    {59, 0x1},  // provisional: the driver reads !byte[dev+0x1b1d]
-    {60, 0x4},
-    {61, 0x0},  // provisional: the driver reads [dev+0x28]
-    {62, 0x0},  // provisional: the driver reads [dev+0x40]
-    {63, 0x0},  // provisional: the driver reads [dev+0x2c]
-    {64, 0x0},  // provisional: the driver reads [dev+0x30]
-    {65, 0x0},  // provisional: the driver reads [dev+0x34]
+    {58, 0x10000},   // NVN_DEVICE_INFO_MEMORY_POOL_PAGE_SIZE (64 KiB on Switch)
+    {59, 0x1},       // NVN_DEVICE_INFO_SUPPORTS_ZERO_FROM_UNMAPPED_VIRTUAL_POOL_PAGES
+    {60, 0x4},       // NVN_DEVICE_INFO_UNIFORM_BUFFER_UPDATE_ALIGNMENT
+    {61, 0x4000},    // NVN_DEVICE_INFO_MAX_TEXTURE_SIZE (16384 on Tegra X1)
+    {62, 0x8000000}, // NVN_DEVICE_INFO_MAX_BUFFER_TEXTURE_SIZE (128M texels on Tegra X1)
+    {63, 0x800},     // NVN_DEVICE_INFO_MAX_3D_TEXTURE_SIZE (2048 on Tegra X1)
+    {64, 0x4000},    // NVN_DEVICE_INFO_MAX_CUBE_MAP_TEXTURE_SIZE (16384 on Tegra X1)
+    {65, 0x4000},    // NVN_DEVICE_INFO_MAX_RECTANGLE_TEXTURE_SIZE (16384 on Tegra X1)
     {66, 0x1},
     {67, 0x1},
     {68, 0x1},

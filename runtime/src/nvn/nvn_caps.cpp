@@ -157,6 +157,12 @@ bool ubwc_flags() {
     return on;
 }
 
+namespace {
+bool g_upload_ring_cached = false;
+}  // namespace
+
+bool upload_ring_cached() { return g_upload_ring_cached; }
+
 // The upload ring takes ~11 MB of CPU writes per course frame (copies and zero padding). Host-visible coherent memory
 // is write-combined (uncached) on Adreno; NX_RING_CACHED=1 asks for a host-cached coherent type first, where the GPU
 // snoops the CPU's caches (PLAN.md R5).
@@ -169,7 +175,8 @@ uint32_t upload_memory_type(uint32_t bits) {
         for (uint32_t k = 0; k < mp.memoryTypeCount; k++)
             if (bits >> k & 1 && (mp.memoryTypes[k].propertyFlags & (plain | VK_MEMORY_PROPERTY_HOST_CACHED_BIT)) ==
                                      (plain | VK_MEMORY_PROPERTY_HOST_CACHED_BIT)) {
-                log("nvn/vk: upload ring in host-cached memory (type %u)", k);
+                if (!g_upload_ring_cached) log("nvn/vk: upload ring in host-cached memory (type %u)", k);
+                g_upload_ring_cached = true;
                 return k;
             }
     }

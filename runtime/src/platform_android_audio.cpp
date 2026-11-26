@@ -25,12 +25,14 @@
 #include <atomic>
 #include <cerrno>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
 #include <deque>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #define VK_NO_PROTOTYPES
@@ -62,12 +64,17 @@ struct Pending {
     void* ctx;
 };
 std::mutex g_audio;
+std::condition_variable g_done_cv;
+std::deque<void*> g_done_queue;
 std::vector<uint32_t> g_ring(kRingFrames);  // one stereo s16 frame per element
 uint64_t g_written = 0, g_read = 0;         // frames, since the stream opened
 uint64_t g_device = 0;                      // frames the callback gave the device (silence included): AAudio's count
 std::atomic<uint64_t> g_latency_ns{0};      // audio_latency_ns
 std::deque<Pending> g_pending;
-std::atomic<uint32_t> g_delay_frames{0};
+// Constant 21.3 ms (1024-frame) lead keeps one extra FMOD/AudioOut buffer pre-filled in g_ring so scheduling jitter
+// never drains the ring to zero. av_sync (when enabled) can raise this further via audio_set_delay_ms().
+constexpr uint32_t kMinLeadFrames = 1024;
+std::atomic<uint32_t> g_delay_frames{kMinLeadFrames};
 std::atomic<uint64_t> g_occ_min{~uint64_t(0)}, g_occ_max{0};
 std::atomic<uint64_t> g_truncations{0}, g_pending_max{0};
 std::atomic<uint64_t> g_latency_ok{0}, g_latency_early{0};
@@ -106,7 +113,6 @@ aaudio_data_callback_result_t audio_cb(AAudioStream*, void*, void* out, int32_t 
     auto* dst = static_cast<uint32_t*>(out);
     size_t missing = 0;
     uint64_t occupancy_now = 0, pending_now = 0;
-    std::vector<void*> finished;
     {
         std::lock_guard lk(g_audio);
         const uint64_t occupancy = g_written - g_read;
@@ -124,7 +130,7 @@ aaudio_data_callback_result_t audio_cb(AAudioStream*, void*, void* out, int32_t 
                 g_device += step_n;
                 const uint64_t due = g_read + g_delay_frames.load(std::memory_order_relaxed);
                 while (!g_pending.empty() && g_pending.front().end <= due) {
-                    finished.push_back(g_pending.front().ctx);
+                    g_done_queue.push_back(g_pending.front().ctx);
                     g_pending.pop_front();
                 }
             }
@@ -137,18 +143,34 @@ aaudio_data_callback_result_t audio_cb(AAudioStream*, void*, void* out, int32_t 
             if (missing) std::memset(dst + n, 0, missing * 4);  // underrun: silence
             const uint64_t due = g_read + g_delay_frames.load(std::memory_order_relaxed);
             while (!g_pending.empty() && g_pending.front().end <= due) {
-                finished.push_back(g_pending.front().ctx);
+                g_done_queue.push_back(g_pending.front().ctx);
                 g_pending.pop_front();
             }
         }
         pending_now = g_pending.size();
+        if (!g_done_queue.empty()) g_done_cv.notify_one();
     }
     cb_stats(frames, missing * 4);
-    for (void* c : finished) g_done(c);
 #if NX_DIAGNOSTICS_ON
     diag::audio_callback(diag_start, monotonic_ns(), frames, uint64_t(missing), occupancy_now, pending_now);
 #endif
     return AAUDIO_CALLBACK_RESULT_CONTINUE;
+}
+
+void done_worker() {
+    set_thread_name("audio-done");
+    for (;;) {
+        std::vector<void*> batch;
+        {
+            std::unique_lock lk(g_audio);
+            g_done_cv.wait(lk, [] { return !g_done_queue.empty(); });
+            while (!g_done_queue.empty()) {
+                batch.push_back(g_done_queue.front());
+                g_done_queue.pop_front();
+            }
+        }
+        for (void* c : batch) g_done(c);
+    }
 }
 }  // namespace
 
@@ -156,15 +178,28 @@ bool audio_open(AudioDone done) {
     g_done = done;
     // NX_MUTE=1 (and headless test runs): no device, the callers pace themselves with a timer (as on Windows and macOS).
     if (headless() || std::getenv("NX_MUTE")) return false;
+    static std::once_flag done_once;
+    std::call_once(done_once, [] { std::thread(done_worker).detach(); });
     AAudioStreamBuilder* b = nullptr;
     if (AAudio_createStreamBuilder(&b) != AAUDIO_OK) return false;
     AAudioStreamBuilder_setFormat(b, AAUDIO_FORMAT_PCM_I16);
     AAudioStreamBuilder_setChannelCount(b, 2);
     AAudioStreamBuilder_setSampleRate(b, 48000);
+    // LOW_LATENCY keeps callback bursts small (192 frames / 4 ms on Adreno/Snapdragon, vs 2886 frames / 60 ms in
+    // MODE_NONE which drains a 4x1024-frame FMOD queue on every callback), while requesting a deeper buffer capacity
+    // prevents hardware underruns under heavy CPU/GPU load.
     AAudioStreamBuilder_setPerformanceMode(b, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
+    AAudioStreamBuilder_setBufferCapacityInFrames(b, 4096);
     AAudioStreamBuilder_setDataCallback(b, audio_cb, nullptr);
-    bool ok = AAudioStreamBuilder_openStream(b, &g_stream) == AAUDIO_OK && AAudioStream_requestStart(g_stream) == AAUDIO_OK;
+    bool ok = AAudioStreamBuilder_openStream(b, &g_stream) == AAUDIO_OK;
     AAudioStreamBuilder_delete(b);
+    if (ok) {
+        int32_t burst = std::max<int32_t>(1, AAudioStream_getFramesPerBurst(g_stream));
+        int32_t cap = AAudioStream_getBufferCapacityInFrames(g_stream);
+        int32_t target = std::min(cap, std::max(burst * 4, ((2048 + burst - 1) / burst) * burst));
+        if (target > 0) AAudioStream_setBufferSizeInFrames(g_stream, target);
+        ok = AAudioStream_requestStart(g_stream) == AAUDIO_OK;
+    }
     if (ok)
         nx::log("audio: AAudio stream: %d frames per burst, buffer %d of %d frames, performance mode %d",
                 int(AAudioStream_getFramesPerBurst(g_stream)), int(AAudioStream_getBufferSizeInFrames(g_stream)),
@@ -246,7 +281,9 @@ AudioDiagnostics audio_diagnostics() {
             g_latency_early.load(std::memory_order_relaxed)};
 }
 
-void audio_set_delay_ms(uint32_t ms) { g_delay_frames.store(std::min<uint32_t>(ms, 500) * 48, std::memory_order_relaxed); }
+void audio_set_delay_ms(uint32_t ms) {
+    g_delay_frames.store(std::max<uint32_t>(kMinLeadFrames, std::min<uint32_t>(ms, 500) * 48), std::memory_order_relaxed);
+}
 
 uint32_t audio_queued() {
     std::lock_guard lk(g_audio);

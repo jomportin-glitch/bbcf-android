@@ -416,7 +416,16 @@ bool make_swapchain() {
     std::vector<VkPresentModeKHR> modes(modes_n);
     p_vkGetPhysicalDeviceSurfacePresentModesKHR(g_physical, g_surface, &modes_n, modes.data());
     auto has = [&](VkPresentModeKHR m) { return std::find(modes.begin(), modes.end(), m) != modes.end(); };
-    if (!std::getenv("NX_FIFO")) {
+    if (const char* pm = std::getenv("NX_PRESENT_MODE"); pm && *pm) {
+        if (std::strcmp(pm, "immediate") == 0 && has(VK_PRESENT_MODE_IMMEDIATE_KHR))
+            ci.presentMode = VK_PRESENT_MODE_IMMEDIATE_KHR;
+        else if (std::strcmp(pm, "mailbox") == 0 && has(VK_PRESENT_MODE_MAILBOX_KHR))
+            ci.presentMode = VK_PRESENT_MODE_MAILBOX_KHR;
+        else if (std::strcmp(pm, "fifo_relaxed") == 0 && has(VK_PRESENT_MODE_FIFO_RELAXED_KHR))
+            ci.presentMode = VK_PRESENT_MODE_FIFO_RELAXED_KHR;
+        else if (std::strcmp(pm, "fifo") == 0)
+            ci.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+    } else if (!std::getenv("NX_FIFO")) {
         if (has(VK_PRESENT_MODE_MAILBOX_KHR))
             ci.presentMode = VK_PRESENT_MODE_MAILBOX_KHR;
         else if (has(VK_PRESENT_MODE_IMMEDIATE_KHR))
@@ -482,6 +491,13 @@ Upload upload_alloc(uint64_t size, uint64_t align) {
     if (async_gpu()) return frame_upload_alloc(size, align);
     uint64_t at = (g_upload_used + align - 1) & ~(align - 1);
     if (at + size > g_upload_size) {
+        if (Upload u = staging_spill(size); u.buffer) {
+            static int spilled = 0;
+            if (spilled++ < 16)
+                log("nvn/vk: upload buffer full (%llu + %llu bytes): spilled to staging buffer",
+                    (unsigned long long)at, (unsigned long long)size);
+            return u;
+        }
         log("nvn/vk: upload buffer full (%llu + %llu bytes)", (unsigned long long)at, (unsigned long long)size);
         at = 0;  // wraps: this submit's earlier data may be overwritten (grow the buffer when this shows)
         replay::dedup_reset();  // shared copies may be among them
@@ -554,6 +570,7 @@ bool begin(bool replay = false) {
 // drain, image frees, write-backs), and gpu_present as a whole; bytes through the upload buffer.
 struct Timing {
     uint64_t submits = 0, replay_ns = 0, encode_ns = 0, fence_ns = 0, submit_ns = 0, present_ns = 0, upload_bytes = 0;
+    uint64_t pres_sem_ns = 0, pres_acq_ns = 0, pres_rec_ns = 0, pres_q_ns = 0;
 } g_timing;
 
 void end_and_wait(VkSemaphore wait, VkSemaphore signal) {
@@ -577,8 +594,8 @@ void end_and_wait(VkSemaphore wait, VkSemaphore signal) {
     uint64_t t1 = plat::monotonic_ns();
     // 2 s at most: a frame's work takes milliseconds; longer is a shader that does not end.
     if (queued) {
-        VkResult w = p_vkWaitForFences(g_device, 1, &g_fence, VK_TRUE, 2'000'000'000ull);
-        if (w == VK_TIMEOUT) gpu_hung("a submit did not finish in 2 s");
+        VkResult w = p_vkWaitForFences(g_device, 1, &g_fence, VK_TRUE, 5'000'000'000ull);
+        if (w == VK_TIMEOUT) gpu_hung("a submit did not finish in 5 s");
         check(w, "vkWaitForFences");
     }
     frame_times().encode_ns += t1 - t0, frame_times().fence_ns += plat::monotonic_ns() - t1;
@@ -597,6 +614,9 @@ void log_timing(uint64_t frames) {
         (unsigned long long)frames, fps, double(t.submits) / double(frames), ms(t.replay_ns), ms(t.encode_ns),
         ms(t.fence_ns), ms(t.submit_ns > known ? t.submit_ns - known : 0), ms(t.present_ns),
         double(t.upload_bytes) / 1e6 / double(frames));
+    if (gpu_busy_on())
+        log("nvn/vk: present breakdown: sem_retire %.2f ms, acquire %.2f ms, record+sub %.2f ms, qpresent %.2f ms",
+            ms(t.pres_sem_ns), ms(t.pres_acq_ns), ms(t.pres_rec_ns), ms(t.pres_q_ns));
     frame_log(frames);
     write_back_log(frames);
     creation_log(frames);  // pipelines and ASTC decodes of the window; saves the pipeline cache now and then
@@ -658,10 +678,14 @@ void gpu_submit(const std::vector<std::shared_ptr<CmdList>>& lists, std::shared_
     g_timing.replay_ns += plat::monotonic_ns() - t0 - (f1.encode_ns - f0.encode_ns) - (f1.fence_ns - f0.fence_ns);
     g_timing.upload_bytes += async ? frame_upload_used() : g_upload_used;
     gpu_profile_mark(g_cb, "end");
-    if (async)  // the profile, zero-draw queries and snapshots read this submit's results right below: waited for
-        frame_submit(VK_NULL_HANDLE, VK_NULL_HANDLE, draw_take_write_backs(),
-                     gpu_profile_on() || zero_draws_on() || debug_snapshots_pending());
-    else
+    if (async) {  // the profile, zero-draw queries and snapshots read this submit's results right below: waited for
+        const bool need_wait = gpu_profile_on() || zero_draws_on() || debug_snapshots_pending();
+        std::vector<WriteBack> wbs = draw_take_write_backs();
+        if (!frame_has_gpu_work() && !need_wait && wbs.empty())
+            frame_abort_empty();
+        else
+            frame_submit(VK_NULL_HANDLE, VK_NULL_HANDLE, std::move(wbs), need_wait);
+    } else
         end_and_wait(VK_NULL_HANDLE, VK_NULL_HANDLE);
     draw_end_submit();  // not waited for: snapshots only (the write-backs went with the submit)
     gpu_profile_collect(), zero_draws_collect();
@@ -753,8 +777,13 @@ void gpu_present(uint64_t texture, const int32_t* crop, bool is_paused_redraw) {
         present_history_sync(want_hist, want_qual, src_w, src_h);
     }
     uint32_t index = 0;
+    const uint64_t tp0 = plat::monotonic_ns();
     VkSemaphore acquired = async_gpu() ? frame_acquire_semaphore() : g_acquired;
+    const uint64_t tp1 = plat::monotonic_ns();
     VkResult r = p_vkAcquireNextImageKHR(g_device, g_swapchain, UINT64_MAX, acquired, VK_NULL_HANDLE, &index);
+    const uint64_t tp2 = plat::monotonic_ns();
+    g_timing.pres_sem_ns += tp1 - tp0;
+    g_timing.pres_acq_ns += tp2 - tp1;
     if (r == VK_ERROR_OUT_OF_DATE_KHR) {
         make_swapchain();
         return;
@@ -838,7 +867,11 @@ void gpu_present(uint64_t texture, const int32_t* crop, bool is_paused_redraw) {
     pi.swapchainCount = 1;
     pi.pSwapchains = &g_swapchain;
     pi.pImageIndices = &index;
+    const uint64_t tp3 = plat::monotonic_ns();
     r = p_vkQueuePresentKHR(g_queue, &pi);
+    const uint64_t tp4 = plat::monotonic_ns();
+    g_timing.pres_rec_ns += tp3 - tp2;
+    g_timing.pres_q_ns += tp4 - tp3;
     plat::frame_presented();  // cores, CPU time, present intervals (frame_stats.cpp)
     // SUBOPTIMAL re-makes the swapchain only when the surface size changed: Android returns it for every present when
     // the swapchain's transform is not the display's (a Galaxy S23 did for Hades), a rebuild per frame.

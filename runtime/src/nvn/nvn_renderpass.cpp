@@ -35,6 +35,9 @@ std::map<FramebufferKey, VkFramebuffer> g_framebuffers;
 uint64_t g_framebuffers_made = 0;
 
 VkRenderPass make_pass(const PassKey& k, uint32_t count) {
+    const VkImageLayout clayout = optimal_rt_layout() ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
+    const VkImageLayout dlayout =
+        optimal_rt_layout() ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
     VkAttachmentDescription att[9]{};
     VkAttachmentReference refs[8]{}, dref{};
     uint32_t n = 0;
@@ -50,8 +53,13 @@ VkRenderPass make_pass(const PassKey& k, uint32_t count) {
         a.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         a.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
         a.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-        a.initialLayout = a.finalLayout = VK_IMAGE_LAYOUT_GENERAL;
-        refs[c] = {n++, VK_IMAGE_LAYOUT_GENERAL};
+        if (optimal_rt_layout()) {
+            a.initialLayout = (a.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) ? VK_IMAGE_LAYOUT_UNDEFINED : clayout;
+            a.finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        } else {
+            a.initialLayout = a.finalLayout = clayout;
+        }
+        refs[c] = {n++, clayout};
     }
     VkSubpassDescription sp{};
     sp.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
@@ -67,8 +75,14 @@ VkRenderPass make_pass(const PassKey& k, uint32_t count) {
         a.stencilLoadOp = !st ? VK_ATTACHMENT_LOAD_OP_DONT_CARE
                               : k[19] ? VkAttachmentLoadOp(k[19] - 1) : VK_ATTACHMENT_LOAD_OP_LOAD;
         a.stencilStoreOp = st ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE;
-        a.initialLayout = a.finalLayout = VK_IMAGE_LAYOUT_GENERAL;
-        dref = {n++, VK_IMAGE_LAYOUT_GENERAL};
+        if (optimal_rt_layout()) {
+            bool clr = a.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR && (!st || a.stencilLoadOp == VK_ATTACHMENT_LOAD_OP_CLEAR);
+            a.initialLayout = clr ? VK_IMAGE_LAYOUT_UNDEFINED : dlayout;
+            a.finalLayout = dlayout;
+        } else {
+            a.initialLayout = a.finalLayout = dlayout;
+        }
+        dref = {n++, dlayout};
         sp.pDepthStencilAttachment = &dref;
     }
     VkRenderPassCreateInfo ci{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};

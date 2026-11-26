@@ -267,6 +267,8 @@ uint32_t consume_audio_render_step();
 uint32_t consume_audio_out_frames(uint32_t max_frames);
 // Freeze Switch 19.2 MHz system ticks during frame pause (and nudge +16.67 ms per stepped frame) so videos & timers never skip.
 uint64_t adjust_guest_ticks(uint64_t raw_ticks, int64_t* effective_pause_out = nullptr);
+bool smooth_clock_enabled();
+void on_frame_presented_clock(uint64_t raw_ticks);
 uint64_t frame_ctrl_gen();
 void request_paused_redraw();
 bool consume_paused_redraw();

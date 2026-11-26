@@ -1,22 +1,11 @@
 #version 450
-// Host pixel -> the picture: `rot` turns host uv into upright uv (the swapchain's preTransform undone), `box` is where
-// the picture sits in the upright target (uv, fit with bars), `crop` the part of the texture shown. Alpha is 1.
-// Touch controls and FPS counter are drawn separately as instanced quads in the same render pass (overlay.vert/frag).
-layout(set = 0, binding = 0) uniform sampler2D src;
-layout(push_constant) uniform P {
-    vec4 rot;   // mat2 columns (x, y) (z, w)
-    vec4 off;   // xy: rot offset; z: unused; w: target width / height (upright)
-    vec4 box;   // x0 y0 w h
-    vec4 crop;  // u0 v0 du dv
-} p;
-layout(location = 0) in vec2 uv;
-layout(location = 0) out vec4 color;
+precision mediump float;
+// Samples the upright game picture at pre-transformed `uv` from present_quad.vert. Alpha is 1.
+// Letterbox bars are cleared via LOAD_OP_CLEAR; touch controls are drawn separately (overlay.vert/frag).
+layout(set = 0, binding = 0) uniform mediump sampler2D src;
+layout(location = 0) in highp vec2 uv;
+layout(location = 0) out mediump vec4 color;
 
 void main() {
-    vec2 up = mat2(p.rot.xy, p.rot.zw) * uv + p.off.xy;
-    vec2 b = (up - p.box.xy) / p.box.zw;
-    vec3 c = vec3(0.0);
-    if (all(greaterThanEqual(b, vec2(0.0))) && all(lessThanEqual(b, vec2(1.0))))
-        c = texture(src, p.crop.xy + b * p.crop.zw).rgb;
-    color = vec4(c, 1.0);
+    color = vec4(texture(src, uv).rgb, 1.0);
 }

@@ -103,19 +103,58 @@ void set_c0_offset(NvnMeaning& m, ShaderStage stage, int byte_offset) {
 
 void set_texture_handle(NvnMeaning& m, bool image, int bank, int word) {
     m.default_bank = bank < 0;
+    m.index = -1;
+    m.sampler_bank = -1;
+    m.sampler_word = -1;
+    m.sampler_index = -1;
+    m.handle_type = 0;
+    m.source = NvnSource::Unknown;
+
+    uint32_t uword = uint32_t(word);
+    uint32_t htype = uword >> 28;
+    if (!image && (bank > 0xFFFF || htype != 0)) {
+        // Ryujinx TextureHandle.PackSlots / PackOffsets:
+        //   slots = cbufSlot0 | ((cbufSlot1 + 1) << 16)
+        //   handle = cbufOffset0 | (cbufOffset1 << 14) | (type << 28)
+        int tex_bank = bank > 0xFFFF ? (bank & 0xFFFF) : (bank < 0 ? 2 : bank);
+        int samp_bank = bank > 0xFFFF ? ((bank >> 16) - 1) : tex_bank;
+        int tex_word = int(uword & 0x3FFFu);
+        int samp_word = int((uword >> 14) & 0x3FFFu);
+        if (tex_bank == 2 && tex_word >= 346 && tex_word < 410 &&
+            !(samp_bank == 2 && samp_word >= 346 && samp_word < 410)) {
+            std::swap(tex_bank, samp_bank);
+            std::swap(tex_word, samp_word);
+        }
+        m.bank = tex_bank;
+        m.word = tex_word;
+        m.sampler_bank = samp_bank;
+        m.sampler_word = samp_word;
+        m.handle_type = uint8_t(htype);
+        m.source = NvnSource::SeparateBinding;
+        if (tex_bank == 2 && tex_word >= 90 && (tex_word - 90) % 2 == 0 && (tex_word - 90) / 2 < 128)
+            m.index = (tex_word - 90) / 2;
+        if (samp_bank == 2 && samp_word >= 346 && (samp_word - 346) % 2 == 0 && (samp_word - 346) / 2 < 32)
+            m.sampler_index = (samp_word - 346) / 2;
+        return;
+    }
+
     m.bank = bank < 0 ? 2 : bank;
     m.word = word;
-    m.index = -1;
-    m.source = NvnSource::Unknown;
     if (m.bank == 2) {
-        // c[2]: texture handle of sampler binding n at byte 0x20 + 8n (verified on every stage), images after 32
-        // texture slots at 0x120 + 8n (inferred from the agl compute shaders: words 72, 74, 76).
+        // c[2] NVN layout (32-bit word offsets):
+        //   8..70   (0x020 + 8n, 32 slots):  BindTexture
+        //   72..86  (0x120 + 8n, 8 slots):   BindImage
+        //   90..344 (0x168 + 8n, 128 slots): BindSeparateTexture
+        //   346..408(0x568 + 8n, 32 slots):  BindSeparateSampler
         int first = image ? 72 : 8;
-        if (word >= first && (word - first) % 2 == 0 && (word - first) / 2 < 32) {
+        if (word >= first && (word - first) % 2 == 0 && (word - first) / 2 < (image ? 16 : 32)) {
             m.source = image ? NvnSource::ImageBinding : NvnSource::SamplerBinding;
             m.index = (word - first) / 2;
+        } else if (!image && word >= 90 && (word - 90) % 2 == 0 && (word - 90) / 2 < 128) {
+            m.source = NvnSource::SeparateBinding;
+            m.index = (word - 90) / 2;
         }
-    } else if (m.bank >= 3 && !image) {
+    } else if (m.bank >= 3 && m.bank < 21) {
         m.source = NvnSource::HandleInUniform;
         m.index = m.bank - 3;
     }

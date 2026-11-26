@@ -10,6 +10,7 @@
 
 #include "nvn.h"
 #include "nvn_pipeline.h"
+#include "nvn_tiling.h"
 #include "nvn_ultrawide.h"
 #include "platform.h"
 
@@ -23,7 +24,7 @@ namespace {
 
 std::mutex g_gpu_lock;
 std::map<uint64_t, MemoryPool*> g_pools_by_gpu;  // gpu start -> pool
-std::vector<uint64_t> g_flushed_textures;        // guarded by objects_lock(): flushed since last submit
+std::vector<std::pair<uint64_t, uint64_t>> g_flushed_textures;  // guarded by objects_lock(): (guest, epoch) flushed since last submit
 std::atomic<uint64_t> g_pools_generation{1};     // bumped with every change of the map, under g_gpu_lock
 uint64_t g_gpu_next = 0x100000000ull;  // NVN GPU addresses are 40-bit; keep 0 and low values invalid
 
@@ -39,11 +40,18 @@ uint64_t gpu_alloc(uint64_t size) {
 void pool_register(MemoryPool* p) {
     std::lock_guard lk(g_gpu_lock);
     g_pools_by_gpu[p->gpu] = p, g_pools_generation.fetch_add(1);
+    p->registered = true;
 }
 
 void pool_unregister(MemoryPool* p) {
     std::lock_guard lk(g_gpu_lock);
+    if (!p->registered) return;
+    p->registered = false;
     g_pools_by_gpu.erase(p->gpu), g_pools_generation.fetch_add(1);
+}
+
+MemoryPool::~MemoryPool() {
+    if (registered) pool_unregister(this);
 }
 
 // Asked for every buffer a replayed draw binds, mostly in the same few pools: each thread keeps the last ranges it
@@ -114,11 +122,49 @@ void MemoryPoolInitialize(CPU& c) {
     c.x[0] = 1;
 }
 
+bool async_pool_finalize() {
+    static const bool on = [] {
+        const char* e = std::getenv("NX_ASYNC_POOL_FINALIZE");
+        return e && e[0] == '1';
+    }();
+    return on;
+}
+
+std::map<uint64_t, std::set<uint64_t>>& pool_textures();
+
 void MemoryPoolFinalize(CPU& c) {
-    wait_submits_so_far(kWaitInvalidate);  // a submit replayed on another thread may still read it
-    worker_finish();                    // the replay thread may still read it
-    gpu_wait(gpu_write_back_serial());  // NX_ASYNC_GPU: no compute result lands in freed memory
-    if (auto* p = get<MemoryPool>(c.x[0])) pool_unregister(p), command_memory_released(p->gpu, p->size);
+    auto* p = get<MemoryPool>(c.x[0]);
+    const bool has_wb = gpu_write_back_serial() != 0 ||
+                        (p && p->memory && written_overlaps_host_range(p->memory, p->size));
+    bool need_sync = !async_pool_finalize() || has_wb || !p || p->has_non_texel_use.load(std::memory_order_acquire);
+    if (!need_sync) {
+        // Also ensure no still-live texture in this pool relies on guest pool memory that hasn't been uploaded yet.
+        std::shared_lock lk(objects_lock());
+        if (auto it = pool_textures().find(c.x[0]); it != pool_textures().end()) {
+            for (uint64_t guest : it->second) {
+                auto o = objects().find(guest);
+                auto* t = o == objects().end() ? nullptr : dynamic_cast<Texture*>(o->second.get());
+                if (!t) continue;
+                if (!t->full_write_texels.load(std::memory_order_acquire) &&
+                    (!t->image || !t->image->uploaded || t->dirty.load(std::memory_order_acquire))) {
+                    need_sync = true;
+                    break;
+                }
+            }
+        }
+    }
+    if (need_sync) {
+        wait_submits_so_far(kWaitFinalize);  // a submit replayed on another thread may still read it
+        if (has_wb) {
+            worker_finish();                    // the replay thread may still read/write it
+            gpu_wait(gpu_write_back_serial());  // NX_ASYNC_GPU: no compute result lands in freed memory
+        }
+    }
+    if (p) {
+        if (has_wb) written_release_host_range(p->memory, p->size);
+        if (need_sync) pool_unregister(p);  // async: deferred to ~MemoryPool() in drain_objects() between replays
+        command_memory_released(p->gpu, p->size);
+    }
     destroy(c.x[0]);
 }
 
@@ -129,6 +175,7 @@ void MemoryPoolMap(CPU& c) {  // void* (const NVNmemoryPool*)
 
 void MemoryPoolGetBufferAddress(CPU& c) {  // NVNbufferAddress (const NVNmemoryPool*)
     auto* p = get<MemoryPool>(c.x[0]);
+    if (p) p->has_non_texel_use.store(true, std::memory_order_release);
     c.x[0] = p ? p->gpu : 0;
 }
 
@@ -180,6 +227,13 @@ std::map<uint64_t, std::set<uint64_t>>& pool_textures() {
 // (NVNmemoryPool*, ptrdiff_t offset, size_t size)
 void MemoryPoolFlushMappedRange(CPU& c) {
     uint64_t pool = c.x[0], off = c.x[1], size = c.x[2];
+    if (auto* mp = get<MemoryPool>(pool); mp && mp->memory && off < mp->size) {
+        uint64_t len = std::min<uint64_t>(size, mp->size - off);
+        if (written_overlaps_host_range(mp->memory + off, len)) {
+            worker_finish();
+            written_release_host_range(mp->memory + off, len);
+        }
+    }
     std::lock_guard lk(objects_lock());
     auto it = pool_textures().find(pool);
     if (it == pool_textures().end()) return;
@@ -197,17 +251,23 @@ void MemoryPoolFlushMappedRange(CPU& c) {
             } else {
                 t->mark_dirty(base - t->offset, end - t->offset);
             }
-            if (!t->image->rendered && g_flushed_textures.size() < 64)
-                g_flushed_textures.push_back(guest);
+            if (!t->image->rendered && g_flushed_textures.size() < 2048)
+                g_flushed_textures.push_back({guest, current_epoch()});
             film_trace(*t, "flushed", base - t->offset, end - t->offset);
         }
     }
 }
 // The CPU is about to read what the GPU wrote: with NX_ASYNC_GPU, compute results still in flight are waited for.
-void MemoryPoolInvalidateMappedRange(CPU&) {
-    wait_submits_so_far(kWaitFinalize);  // a submit replayed on another thread: its results first (nvn_queue.cpp)
-    worker_finish();  // compute results reach guest memory when their submit is replayed and done
-    gpu_wait(gpu_write_back_serial());
+void MemoryPoolInvalidateMappedRange(CPU& c) {
+    auto* mp = get<MemoryPool>(c.x[0]);
+    uint64_t len = (mp && mp->memory && c.x[1] < mp->size) ? std::min<uint64_t>(c.x[2], mp->size - c.x[1]) : 0;
+    const bool has_wb = gpu_write_back_serial() != 0 || (len && written_overlaps_host_range(mp->memory + c.x[1], len));
+    if (!async_pool_finalize() || has_wb) {
+        wait_submits_so_far(kWaitInvalidate);  // a submit replayed on another thread: its results first (nvn_queue.cpp)
+        if (has_wb || !async_pool_finalize()) worker_finish();
+        gpu_wait(gpu_write_back_serial());
+    }
+    if (len) written_invalidate_host_range(mp->memory + c.x[1], len);
 }
 
 // ---- buffers ----------------------------------------------------------------------------------------------------
@@ -225,6 +285,7 @@ void BufferInitialize(CPU& c) {  // NVNboolean (NVNbuffer*, const NVNbufferBuild
     b.offset = driver(c, "nvnBufferBuilderGetMemoryOffset", {builder});
     b.size = driver(c, "nvnBufferBuilderGetSize", {builder});
     if (auto* p = get<MemoryPool>(b.pool)) {
+        p->has_non_texel_use.store(true, std::memory_order_release);
         b.memory = pool_host(*p, b.offset);
         b.gpu = p->gpu + b.offset;
     }
@@ -306,6 +367,8 @@ void TextureInitialize(CPU& c) {  // NVNboolean (NVNtexture*, const NVNtextureBu
     t.samples = uint32_t(driver(c, "nvnTextureBuilderGetSamples", {builder}));
     t.width = uint32_t(driver(c, "nvnTextureBuilderGetWidth", {builder}));
     t.height = uint32_t(driver(c, "nvnTextureBuilderGetHeight", {builder}));
+    t.guest_width = t.width;
+    t.guest_height = t.height;
     t.depth = uint32_t(driver(c, "nvnTextureBuilderGetDepth", {builder}));
     t.stride = uint32_t(driver(c, "nvnTextureBuilderGetStride", {builder}));
     t.depth_stencil_mode = uint32_t(driver(c, "nvnTextureBuilderGetDepthStencilMode", {builder}));
@@ -313,6 +376,7 @@ void TextureInitialize(CPU& c) {  // NVNboolean (NVNtexture*, const NVNtextureBu
     t.offset = driver(c, "nvnTextureBuilderGetMemoryOffset", {builder});
     t.storage_size = texture_storage_size(c, builder);
     uw_widen_texture(t);  // NX_ULTRAWIDE: screen-sized render targets get the display's width
+    res_scale_texture(t);  // NX_RENDER_RES=540p/480p: downscale 16:9 render targets
     // NX_TRACE_TEX_CALLER=<w>x<h>: the guest call chain of every texture made at that size (who sizes the targets).
     if (static const char* e = std::getenv("NX_TRACE_TEX_CALLER"); e) {
         static unsigned tw = 0, th = 0;
@@ -365,6 +429,7 @@ void TextureInitialize(CPU& c) {  // NVNboolean (NVNtexture*, const NVNtextureBu
     if (auto* p = get<MemoryPool>(t.pool)) {
         t.memory = pool_host(*p, t.offset);
         t.gpu = p->gpu + t.offset;
+        t.pool_avail = t.offset < p->size ? p->size - t.offset : 0;
     }
     if (g_trace || trace_textures())
         log("nvn: texture %llx: memory %llx target %u format %#x %ux%ux%u levels %u samples %u flags %x size %llx block height %u "
@@ -454,6 +519,13 @@ void TextureFinalize(CPU& c) {
     auto guard = reinit_guard();
     uint64_t guest = c.x[0];
     if (trace_textures()) log("nvn: texture %llx finalized", (unsigned long long)guest);
+    if (auto* t = get<Texture>(guest)) {
+        if (!t->full_write_texels.load(std::memory_order_acquire) &&
+            (!t->image || !t->image->uploaded || t->dirty.load(std::memory_order_acquire))) {
+            if (auto* mp = get<MemoryPool>(t->pool))
+                mp->has_non_texel_use.store(true, std::memory_order_release);
+        }
+    }
     static const bool old = texture_race_old();
     {
         std::lock_guard lk(objects_lock());
@@ -583,8 +655,12 @@ void write_texels(CPU& c, uint64_t row_stride, uint64_t image_stride) {
     if (n == 1 || n == 100 || n == 1000)
         log("nvn: WriteTexels #%llu into %llx (%ux%u fmt %#x): %ux%ux%u at %u,%u,%u level %u", (unsigned long long)n,
             (unsigned long long)c.x[0], t->width, t->height, t->format, w.w, w.h, w.d, w.x, w.y, w.z, w.level);
+    const bool covers_full = (w.level == 0 && w.x == 0 && w.y == 0 && w.w == t->width && w.h == t->height &&
+                              t->levels <= 1 && t->depth <= 1 && t->target == 1);
     t->writes.push_back(std::move(w));
+    if (covers_full) t->full_write_texels.store(true, std::memory_order_release);
     t->has_writes.store(true, std::memory_order_release);
+    if (g_flushed_textures.size() < 2048) g_flushed_textures.push_back({c.x[0], current_epoch()});
 }
 
 void TextureWriteTexels(CPU& c) { write_texels(c, 0, 0); }
@@ -596,8 +672,14 @@ void TextureFlushTexels(CPU&) {}  // coherent: the writes above are what matters
         auto* t = get<Texture>(c.x[0]);       \
         c.x[0] = t ? uint64_t(t->field) : 0;  \
     }
-NX_TEXTURE_GETTER(TextureGetWidth, width)
-NX_TEXTURE_GETTER(TextureGetHeight, height)
+void TextureGetWidth(CPU& c) {
+    auto* t = get<Texture>(c.x[0]);
+    c.x[0] = t ? uint64_t(t->guest_width ? t->guest_width : t->width) : 0;
+}
+void TextureGetHeight(CPU& c) {
+    auto* t = get<Texture>(c.x[0]);
+    c.x[0] = t ? uint64_t(t->guest_height ? t->guest_height : t->height) : 0;
+}
 NX_TEXTURE_GETTER(TextureGetDepth, depth)
 NX_TEXTURE_GETTER(TextureGetFormat, format)
 NX_TEXTURE_GETTER(TextureGetTarget, target)
@@ -609,7 +691,30 @@ NX_TEXTURE_GETTER(TextureGetMemoryPool, pool)
 NX_TEXTURE_GETTER(TextureGetMemoryOffset, offset)
 NX_TEXTURE_GETTER(TextureGetStorageSize, storage_size)
 NX_TEXTURE_GETTER(TextureGetDepthStencilMode, depth_stencil_mode)
+NX_TEXTURE_GETTER(TextureGetTextureAddress, gpu)
 #undef NX_TEXTURE_GETTER
+
+void TextureGetViewOffset(CPU& c) {
+    auto* t = get<Texture>(c.x[0]);
+    if (!t || !c.x[1]) {
+        c.x[0] = 0;
+        return;
+    }
+    ViewInfo v = read_view(c, c.x[1]);
+    uint32_t bw = 1, bh = 1, bpp = 4;
+    format_block(t->format, bw, bh, bpp);
+    if (t->stride) {
+        uint64_t layer_sz = uint64_t(t->stride) * ((t->height + bh - 1) / bh);
+        c.x[0] = layer_sz * v.min_layer;
+        return;
+    }
+    uint32_t layers = (t->target == 8) ? 6u : (t->target == 9 ? std::max(6u, t->depth) : std::max(1u, t->depth));
+    auto layout = block_linear_layout(t->width, t->height, layers, std::max(1u, t->levels), bw, bh, bpp,
+                                      t->block_height_gobs);
+    uint64_t off = uint64_t(v.min_layer) * layout.tiled_layer_stride;
+    if (v.base_level < layout.levels.size()) off += layout.levels[v.base_level].tiled_offset;
+    c.x[0] = off;
+}
 
 // ---- samplers and descriptor pools ----------------------------------------------------------------------------
 
@@ -619,6 +724,7 @@ void DescriptorPoolInitialize(CPU& c) {
     d.pool = c.x[1];
     d.offset = c.x[2];
     d.count = uint32_t(c.x[3]);
+    if (auto* p = get<MemoryPool>(d.pool)) p->has_non_texel_use.store(true, std::memory_order_release);
     c.x[0] = 1;
 }
 
@@ -682,6 +788,8 @@ void DescriptorPoolGetSize(CPU& c) {
 void DeviceGetTextureHandle(CPU& c) { c.x[0] = (c.x[1] & 0xFFFFF) | ((c.x[2] & 0xFFF) << 20); }
 void DeviceGetTexelFetchHandle(CPU& c) { c.x[0] = c.x[1] & 0xFFFFF; }
 void DeviceGetImageHandle(CPU& c) { c.x[0] = c.x[1] & 0xFFFFF; }
+void DeviceGetSeparateTextureHandle(CPU& c) { c.x[0] = c.x[1] & 0xFFFFF; }
+void DeviceGetSeparateSamplerHandle(CPU& c) { c.x[0] = (c.x[1] & 0xFFF) << 20; }
 
 }  // namespace
 
@@ -721,6 +829,8 @@ NX_HLE("nvnTextureGetMemoryPool", TextureGetMemoryPool);
 NX_HLE("nvnTextureGetMemoryOffset", TextureGetMemoryOffset);
 NX_HLE("nvnTextureGetStorageSize", TextureGetStorageSize);
 NX_HLE("nvnTextureGetDepthStencilMode", TextureGetDepthStencilMode);
+NX_HLE("nvnTextureGetTextureAddress", TextureGetTextureAddress);
+NX_HLE("nvnTextureGetViewOffset", TextureGetViewOffset);
 NX_HLE("nvnSamplerPoolInitialize", DescriptorPoolInitialize);
 NX_HLE("nvnTexturePoolInitialize", DescriptorPoolInitialize);
 NX_HLE("nvnSamplerPoolFinalize", DescriptorPoolFinalize);
@@ -736,11 +846,26 @@ NX_HLE("nvnTexturePoolGetSize", DescriptorPoolGetSize);
 NX_HLE("nvnDeviceGetTextureHandle", DeviceGetTextureHandle);
 NX_HLE("nvnDeviceGetTexelFetchHandle", DeviceGetTexelFetchHandle);
 NX_HLE("nvnDeviceGetImageHandle", DeviceGetImageHandle);
+NX_HLE("nvnDeviceGetSeparateTextureHandle", DeviceGetSeparateTextureHandle);
+NX_HLE("nvnDeviceGetSeparateSamplerHandle", DeviceGetSeparateSamplerHandle);
 
-std::vector<uint64_t> take_flushed_textures() {
+std::vector<uint64_t> take_flushed_textures(uint64_t mark) {
     std::lock_guard lk(objects_lock());
     std::vector<uint64_t> out;
-    out.swap(g_flushed_textures);
+    if (!mark) {
+        out.reserve(g_flushed_textures.size());
+        for (const auto& [guest, ep] : g_flushed_textures) out.push_back(guest);
+        g_flushed_textures.clear();
+        return out;
+    }
+    size_t keep = 0;
+    for (size_t i = 0; i < g_flushed_textures.size(); i++) {
+        if (g_flushed_textures[i].second <= mark)
+            out.push_back(g_flushed_textures[i].first);
+        else
+            g_flushed_textures[keep++] = g_flushed_textures[i];
+    }
+    g_flushed_textures.resize(keep);
     return out;
 }
 

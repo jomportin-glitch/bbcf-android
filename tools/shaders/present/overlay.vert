@@ -25,13 +25,15 @@ void main() {
         vec2( 1.0, -1.0), vec2(1.0,  1.0), vec2(-1.0, 1.0)
     );
     Shape sh = ov.shapes[gl_InstanceIndex];
-    float pad_r = sh.geom.z + 0.006;
+    float r = sh.geom.z;
+    float r_out = r + 0.005;
+    float pad_r = r + 0.006;
     vec2 v = kQuad[gl_VertexIndex] * pad_r;
     vec2 up = vec2(sh.geom.x + v.x / p.off.w, sh.geom.y + v.y);
     // Inverse of up = M * uv + off.xy (M is an orthogonal 2D rotation matrix -> M^-1 = transpose(M))
     vec2 uv = transpose(mat2(p.rot.xy, p.rot.zw)) * (up - p.off.xy);
     gl_Position = vec4(uv * 2.0 - 1.0, 0.0, 1.0);
     v_local = v;
-    v_geom = sh.geom;
+    v_geom = vec4(r * r, r_out * r_out, 10.0 / max(r, 1e-4), sh.geom.w);
     v_glyphs = sh.glyphs;
 }

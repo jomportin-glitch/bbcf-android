@@ -339,6 +339,16 @@ if(ANDROID AND (NX_GAME STREQUAL "bbtag" OR NX_GAME STREQUAL "bbtagimport"))
     target_link_options(bbtagimport PRIVATE -Wl,-z,max-page-size=16384)
 endif()
 
+# Avatar Legends: The Fighting Game import on the phone (games/avatar/import, ImportActivity)
+if(ANDROID AND (NX_GAME STREQUAL "avatar" OR NX_GAME STREQUAL "avatarimport"))
+    add_library(avatarimport SHARED games/avatar/import/avatar_import_jni.cpp
+        "${NX_IMPORTER_DIR}/nximport.cpp" "${NX_IMPORTER_DIR}/nxcrypto.cpp")
+    target_include_directories(avatarimport PRIVATE "${NX_IMPORTER_DIR}" games/avatar/import runtime/include)
+    target_compile_options(avatarimport PRIVATE -O2 -fvisibility=hidden -march=armv8-a+crypto)
+    target_link_libraries(avatarimport PRIVATE log dl z)
+    target_link_options(avatarimport PRIVATE -Wl,-z,max-page-size=16384)
+endif()
+
 
 if(NX_RELEASE)
     target_compile_definitions(${NX_GAME} PRIVATE NX_RELEASE)

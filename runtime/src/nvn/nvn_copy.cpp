@@ -14,6 +14,7 @@
 
 #include "nvn_draw_state.h"
 #include "nvn_pipeline.h"
+#include "nvn_ultrawide.h"
 #include "nvn_vk.h"
 
 namespace nx::nvn {
@@ -145,6 +146,18 @@ void replay_copy(VkCommandBuffer cb, const Cmd& c, const CmdList& list) {
     VkImageSubresourceLayers ds = sub(*dst, dl, info.dst[2], info.dst[5], info.dst_view.min_layer, d3d);
     int32_t sw = std::max(info.src[3], 1), sh = std::max(info.src[4], 1);
     int32_t dw = std::max(info.dst[3], 1), dh = std::max(info.dst[4], 1);
+    if (src->res_scale < 0.999f) {
+        uint32_t max_w = std::max(1u, src->width >> sl), max_h = std::max(1u, src->height >> sl);
+        res_scale_span(info.src[0], sw, src->res_scale, max_w);
+        res_scale_span(info.src[1], sh, src->res_scale, max_h);
+        sw = std::max(1, sw), sh = std::max(1, sh);
+    }
+    if (dst->res_scale < 0.999f) {
+        uint32_t max_w = std::max(1u, dst->width >> dl), max_h = std::max(1u, dst->height >> dl);
+        res_scale_span(info.dst[0], dw, dst->res_scale, max_w);
+        res_scale_span(info.dst[1], dh, dst->res_scale, max_h);
+        dw = std::max(1, dw), dh = std::max(1, dh);
+    }
     if (same) {
         // One subresource and layer range, and the rectangles (and 3D slices) meet: Vulkan forbids it, dropped.
         bool overlap = ss.mipLevel == ds.mipLevel &&

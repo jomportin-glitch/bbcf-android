@@ -194,6 +194,10 @@ Kind kind(uint32_t nvn) {
 }  // namespace
 
 bool bc_view_format(const GpuImage& img, uint32_t nvn, VkFormat& out) {
+    if (img.auto_mips) {
+        out = (nvn == 0x4e) ? VK_FORMAT_R8G8B8A8_SRGB : (nvn == 0x4d) ? VK_FORMAT_R8G8B8A8_UNORM : img.format;
+        return true;
+    }
     if (!bc_host_decode(img.nvn_format)) return false;
     // A view of a decoded image: the decoded format of the view's BC format when it decodes to the same texel size
     // (BC7 UNORM seen as BC7 sRGB), else the image's own.
@@ -280,6 +284,69 @@ void bc_decode(uint32_t nvn_format, const uint8_t* blocks, uint32_t width, uint3
                         uint32_t pxx = bx * 4 + x;
                         if (pxx >= width) break;
                         std::memcpy(out + ((uint64_t(s) * height + py) * width + pxx) * bytes, px[y * 4 + x], bytes);
+                    }
+                }
+            }
+}
+
+void bc_decode_half(uint32_t nvn_format, const uint8_t* blocks, uint32_t src_w, uint32_t src_h, uint32_t slices,
+                    uint8_t* out) {
+    Kind k = kind(nvn_format);
+    const uint32_t bytes = bc_decoded_bytes(nvn_format);
+    const uint32_t bw = (src_w + 3) / 4, bh = (src_h + 3) / 4;
+    const uint32_t dst_w = std::max(1u, src_w >> 1), dst_h = std::max(1u, src_h >> 1);
+    const uint32_t block_size = k == kBc1 || k == kBc1a || k == kBc4 || k == kBc4s ? 8 : 16;
+    for (uint32_t s = 0; s < slices; s++)
+        for (uint32_t by = 0; by < bh; by++)
+            for (uint32_t bx = 0; bx < bw; bx++) {
+                const uint8_t* b = blocks + ((uint64_t(s) * bh + by) * bw + bx) * block_size;
+                uint8_t px[16][4] = {};
+                switch (k) {
+                    case kBc1: bc1_colors(b, px, false, false); break;
+                    case kBc1a: bc1_colors(b, px, false, true); break;
+                    case kBc2:
+                        bc1_colors(b + 8, px, true, false);
+                        for (int i = 0; i < 16; i++) px[i][3] = uint8_t(((b[i / 2] >> (4 * (i & 1))) & 15) * 17);
+                        break;
+                    case kBc3: {
+                        uint8_t a[16];
+                        bc4(b, a, false);
+                        bc1_colors(b + 8, px, true, false);
+                        for (int i = 0; i < 16; i++) px[i][3] = a[i];
+                        break;
+                    }
+                    case kBc4: case kBc4s: {
+                        uint8_t r[16];
+                        bc4(b, r, k == kBc4s);
+                        for (int i = 0; i < 16; i++) px[i][0] = r[i];
+                        break;
+                    }
+                    case kBc5: case kBc5s: {
+                        uint8_t r[16], g[16];
+                        bc4(b, r, k == kBc5s);
+                        bc4(b + 8, g, k == kBc5s);
+                        for (int i = 0; i < 16; i++) px[i][0] = r[i], px[i][1] = g[i];
+                        break;
+                    }
+                    case kBc7: bc7(b, px); break;
+                    default: break;
+                }
+                for (uint32_t hy = 0; hy < 2; hy++) {
+                    const uint32_t dy = by * 2 + hy;
+                    if (dy >= dst_h) break;
+                    const uint32_t sy0 = hy * 2, sy1 = (by * 4 + sy0 + 1 < src_h) ? sy0 + 1 : sy0;
+                    for (uint32_t hx = 0; hx < 2; hx++) {
+                        const uint32_t dx = bx * 2 + hx;
+                        if (dx >= dst_w) break;
+                        const uint32_t sx0 = hx * 2, sx1 = (bx * 4 + sx0 + 1 < src_w) ? sx0 + 1 : sx0;
+                        uint8_t avg[4];
+                        const uint8_t* p00 = px[sy0 * 4 + sx0];
+                        const uint8_t* p10 = px[sy0 * 4 + sx1];
+                        const uint8_t* p01 = px[sy1 * 4 + sx0];
+                        const uint8_t* p11 = px[sy1 * 4 + sx1];
+                        for (uint32_t c = 0; c < bytes; c++)
+                            avg[c] = uint8_t((uint32_t(p00[c]) + p10[c] + p01[c] + p11[c] + 2u) >> 2);
+                        std::memcpy(out + ((uint64_t(s) * dst_h + dy) * dst_w + dx) * bytes, avg, bytes);
                     }
                 }
             }

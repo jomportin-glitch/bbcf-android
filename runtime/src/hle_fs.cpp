@@ -81,11 +81,12 @@ std::map<std::string, fs::path> g_mounts;
 struct File {
     FILE* f;
     std::string path;
+    int mode = 1;
     const nxi::GameImage::Entry* entry = nullptr;  // a RomFS file of the game image (f is null)
     int aoc_index = -1;                            // -1 = main RomFS, >= 0 = AOC/DLC index
-    File(FILE* file, std::string p) : f(file), path(std::move(p)) {}
-    File(const nxi::GameImage::Entry* e, int aoc, std::string p)
-        : f(nullptr), path(std::move(p)), entry(e), aoc_index(aoc) {}
+    File(FILE* file, std::string p, int m = 1) : f(file), path(std::move(p)), mode(m) {}
+    File(const nxi::GameImage::Entry* e, int aoc, std::string p, int m = 1)
+        : f(nullptr), path(std::move(p)), mode(m), entry(e), aoc_index(aoc) {}
     File(const File&) = delete;  // owns the FILE: one instance only
     File& operator=(const File&) = delete;
     ~File() {
@@ -510,7 +511,7 @@ void OpenFile(CPU& c) {  // (FileHandle* out, path, int mode: 1 read, 2 write, 4
         std::fwrite(v->data(), 1, v->size(), f);
         std::fflush(f);
         uint64_t h = g_next++;
-        g_files[h] = std::make_shared<File>(f, guest);
+        g_files[h] = std::make_shared<File>(f, guest, mode);
         st<uint64_t>(c.x[0], h);
         note_open("OpenFile", guest, "virtual");
         if (trace_fs()) log("fs: OpenFile(%s) -> virtual, %zu bytes", guest.c_str(), v->size());
@@ -524,7 +525,7 @@ void OpenFile(CPU& c) {  // (FileHandle* out, path, int mode: 1 read, 2 write, 4
             if (fs::path mp = mod_file(rel); !mp.empty()) {  // a mod's file replaces (or adds to) the game's
                 if (FILE* f = plat::fopen_utf8(utf8(mp), "rb")) {
                     uint64_t h = g_next++;
-                    g_files[h] = std::make_shared<File>(f, guest);
+                    g_files[h] = std::make_shared<File>(f, guest, mode);
                     st<uint64_t>(c.x[0], h);
                     note_open("OpenFile", guest, "ok (mod)");
                     log("fs: mod file %s", rel.c_str());
@@ -541,7 +542,7 @@ void OpenFile(CPU& c) {  // (FileHandle* out, path, int mode: 1 read, 2 write, 4
             return;
         }
         uint64_t h = g_next++;
-        g_files[h] = std::make_shared<File>(e, aoc, guest);
+        g_files[h] = std::make_shared<File>(e, aoc, guest, mode);
         st<uint64_t>(c.x[0], h);
         note_open("OpenFile", guest, aoc >= 0 ? "ok (AOC)" : "ok (game file)");
         if (trace_fs()) log("fs: OpenFile(%s, %d) -> %llu (%s)", guest.c_str(), mode, (unsigned long long)h,
@@ -564,7 +565,7 @@ void OpenFile(CPU& c) {  // (FileHandle* out, path, int mode: 1 read, 2 write, 4
         return;
     }
     uint64_t h = g_next++;
-    g_files[h] = std::make_shared<File>(f, guest);
+    g_files[h] = std::make_shared<File>(f, guest, mode);
     st<uint64_t>(c.x[0], h);
     note_open("OpenFile", guest, "ok");
     if (trace_fs()) log("fs: OpenFile(%s, %d) -> %llu", guest.c_str(), mode, (unsigned long long)h);
@@ -670,6 +671,22 @@ void FlushFile(CPU& c) {
         fflush(file->f);
     }
     c.x[0] = kOk;
+}
+
+void GetFileOpenMode(CPU& c) {  // (FileHandle) -> int
+    auto file = open_file(c.x[0]);
+    c.x[0] = file ? uint64_t(uint32_t(file->mode)) : 0;
+}
+
+void DeleteDirectory(CPU& c) {
+    std::lock_guard lk(g_fs);
+    fs::path p = resolve(cstr(c.x[0]));
+    std::error_code ec;
+    if (p.empty() || !fs::is_directory(p, ec)) {
+        c.x[0] = kPathNotFound;
+        return;
+    }
+    c.x[0] = fs::remove(p, ec) ? kOk : kPathNotFound;
 }
 
 // ---- directories ----------------------------------------------------------------------------------------------
@@ -867,6 +884,8 @@ NX_HLE("_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", ReadFileOut);
 NX_HLE("_ZN2nn2fs8ReadFileENS0_10FileHandleElPvm", ReadFile);
 NX_HLE("_ZN2nn2fs9WriteFileENS0_10FileHandleElPKvmRKNS0_11WriteOptionE", WriteFile);
 NX_HLE("_ZN2nn2fs9FlushFileENS0_10FileHandleE", FlushFile);
+NX_HLE("_ZN2nn2fs15GetFileOpenModeENS0_10FileHandleE", GetFileOpenMode);
+NX_HLE("_ZN2nn2fs15DeleteDirectoryEPKc", DeleteDirectory);
 NX_HLE("_ZN2nn2fs25EnableGlobalFileDataCacheEPvm", EnableGlobalFileDataCache);
 NX_HLE("_ZN2nn2fs26DisableGlobalFileDataCacheEv", DisableGlobalFileDataCache);
 NX_HLE("_ZN2nn2fs6CommitEPKc", Commit);

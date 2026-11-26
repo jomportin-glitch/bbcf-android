@@ -13,6 +13,11 @@ namespace nx {
 
 // ---- svcGetInfo -------------------------------------------------------------------------------------------------
 
+static uint64_t g_system_resource_size = 0;
+
+void set_system_resource_size(uint64_t size) { g_system_resource_size = size; }
+uint64_t system_resource_size() { return g_system_resource_size ? g_system_resource_size : game::kInfo.system_resource_size; }
+
 uint64_t get_info(uint32_t type, uint32_t handle, uint64_t sub, uint32_t& rc) {
     (void)handle;
     rc = 0;
@@ -33,7 +38,7 @@ uint64_t get_info(uint32_t type, uint32_t handle, uint64_t sub, uint32_t& rc) {
         case 13: return kAddressSpaceSize;
         case 14: return kStackBase;
         case 15: return kStackSize;
-        case 16: return game::kInfo.system_resource_size;  // SystemResourceSizeTotal
+        case 16: return system_resource_size();  // SystemResourceSizeTotal
         case 17: return 0;
         case 18: return game::kInfo.program_id;  // ProgramId
         case 20: {  // UserExceptionContextAddress: a page of ours (SDK 16 keeps its dying-message region at +0x1C0)
@@ -43,6 +48,12 @@ uint64_t get_info(uint32_t type, uint32_t handle, uint64_t sub, uint32_t& rc) {
         case 21: return 0xCD500000;
         case 22: return heap_size() + 0x4000000;
         case 23: return 1;  // IsApplication
+        case 24: return 64; // FreeThreadCount
+        case 25: return 0;  // ThreadTickCountEx
+        case 26: return 1;  // IsSvcPermitted (16.0.0+)
+        case 27: return 0;  // IoRegionHint (17.0.0+)
+        case 28: return 0;  // AliasRegionExtraSize (18.0.0+)
+        case 29: return 0;  // TransferMemoryHint (19.0.0+)
         case 0xF0000002: return 0;  // ThreadTickCount
         default:
             log("svcGetInfo: unknown type %u sub %llu", type, (unsigned long long)sub);

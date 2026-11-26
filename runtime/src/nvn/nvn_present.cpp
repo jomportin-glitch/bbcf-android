@@ -398,7 +398,7 @@ bool make_pipeline(VkFormat format) {
     VkAttachmentDescription color{};
     color.format = format;
     color.samples = VK_SAMPLE_COUNT_1_BIT;
-    color.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;  // every pixel is written
+    color.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;  // hardware fast-clear for letterbox bars (present_quad skips bars)
     color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
     color.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
     color.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
@@ -436,7 +436,8 @@ bool make_pipeline(VkFormat format) {
     pli.pushConstantRangeCount = 1, pli.pPushConstantRanges = &push;
     if (p_vkCreatePipelineLayout(d, &pli, nullptr, &g.layout) != VK_SUCCESS) return false;
 
-    bool ok = build_pipeline(g.render_pass, kFragment, sizeof kFragment, &g.pipeline) &&
+    bool ok = build_pipeline(g.render_pass, kPresentQuadVertex, sizeof kPresentQuadVertex, kFragment, sizeof kFragment,
+                             false, &g.pipeline) &&
               build_pipeline(g.render_pass, kOverlayVertex, sizeof kOverlayVertex, kOverlayFragment,
                              sizeof kOverlayFragment, true, &g.overlay_pipeline);
     if (ok) {
@@ -673,8 +674,10 @@ bool present_pass_record(VkCommandBuffer cb, GpuImage& src, const int32_t* crop,
         p.crop[0] = float(out_w), p.crop[1] = float(out_h), p.crop[2] = std::exp2(-fsr_sharpness()), p.crop[3] = 0;
     }
 
+    VkClearValue clear_black{{{0.0f, 0.0f, 0.0f, 1.0f}}};
     VkRenderPassBeginInfo rb{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
     rb.renderPass = g.render_pass, rb.framebuffer = g.framebuffers[index], rb.renderArea = {{0, 0}, g.extent};
+    rb.clearValueCount = 1, rb.pClearValues = &clear_black;
     p_vkCmdBeginRenderPass(cb, &rb, VK_SUBPASS_CONTENTS_INLINE);
     VkViewport v{0, 0, float(g.extent.width), float(g.extent.height), 0, 1};
     VkRect2D sc{{0, 0}, g.extent};
@@ -685,7 +688,7 @@ bool present_pass_record(VkCommandBuffer cb, GpuImage& src, const int32_t* crop,
     VkDescriptorSet main_set = rcas_set ? rcas_set : set;
     p_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g.layout, 0, 1, &main_set, 0, nullptr);
     p_vkCmdPushConstants(cb, g.layout, kPushStages, 0, sizeof p, &p);
-    p_vkCmdDraw(cb, 3, 1, 0, 0);
+    p_vkCmdDraw(cb, main_pipe == g.pipeline ? 6 : 3, 1, 0, 0);
     if (count > 0 && g.overlay_pipeline) {
         p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g.overlay_pipeline);
         p_vkCmdDraw(cb, 6, uint32_t(count), 0, 0);
@@ -898,12 +901,18 @@ void present_history_sync(int want_frames, int want_quality, uint32_t src_w, uin
     if (!d) return;
 
     const bool use_yuv = (g.hist_encode_pipeline != VK_NULL_HANDLE && g.pipeline_yuv != VK_NULL_HANDLE);
-    // Tier 0: 640x360, Tier 1: 960x540, Tier 2: 1280x720, Tier 3: Native Full HD (1920x1080 if game renders >720p, else 1280x720).
+    // Tier 0: 640x360, Tier 1: 960x540, Tier 2: 1280x720, Tier 3: Native Full HD (capped to actual rendered size).
     uint32_t tier_w[4] = {640u, 960u, 1280u, 1920u};
     uint32_t tier_h[4] = {360u, 540u, 720u, 1080u};
-    if (src_w > 0 && src_h > 0 && src_w <= 1360u) {
-        tier_w[3] = 1280u;
-        tier_h[3] = 720u;
+    if (src_w >= 480u && src_h >= 270u) {
+        const uint32_t cap_w = (src_w + 1u) & ~1u;
+        const uint32_t cap_h = (src_h + 1u) & ~1u;
+        for (int q = 0; q < 4; q++) {
+            if (tier_w[q] > cap_w || tier_h[q] > cap_h) {
+                tier_w[q] = cap_w;
+                tier_h[q] = cap_h;
+            }
+        }
     }
     // Try requested quality first; gracefully step down if device RAM/VRAM budget cannot hold the full tier.
     for (int q = want_quality; q >= 0; q--) {

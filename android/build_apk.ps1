@@ -38,7 +38,7 @@ foreach ($abi in $abiList) {
     }
     if ($Release) { cmake -B $build -DNX_RELEASE=ON | Out-Null }
     $targets = @($Game)
-    if (($Game -eq "p5r" -or $Game -eq "p4g" -or $Game -eq "p4au" -or $Game -eq "bbcf" -or $Game -eq "bbtag") -and $abi -eq "arm64-v8a") {
+    if (($Game -eq "p5r" -or $Game -eq "p4g" -or $Game -eq "p4au" -or $Game -eq "bbcf" -or $Game -eq "bbtag" -or $Game -eq "avatar") -and $abi -eq "arm64-v8a") {
         $harness = "$root\private\build\spirv_harness_android\libspirvharness.so"
         if (-not (Test-Path $harness)) {
             throw "missing $harness"

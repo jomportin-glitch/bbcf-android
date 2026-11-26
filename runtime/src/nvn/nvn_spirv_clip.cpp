@@ -112,6 +112,66 @@ bool patch_clip_z(const std::vector<uint32_t>& in, std::vector<uint32_t>& out) {
     return true;
 }
 
+// Emulates layered 3D slice rendering (UE4 WriteToSliceVS -> CombineLUT) via one 2D slice pass per instance:
+// replaces OpLoad of BuiltIn BaseInstance with 0 so (InstanceIndex - BaseInstance) evaluates to firstInstance (slice).
+bool patch_base_instance_zero(const std::vector<uint32_t>& in, std::vector<uint32_t>& out) {
+    if (in.size() < 5) return false;
+    std::vector<Inst> insts;
+    for (size_t i = 5; i < in.size();) {
+        uint32_t len = in[i] >> 16;
+        if (!len || i + len > in.size()) return false;
+        insts.push_back({i, in[i] & 0xffff, len});
+        i += len;
+    }
+    constexpr uint32_t OpCopyObject = 83;
+    constexpr uint32_t BuiltInBaseInstance = 4425;
+    uint32_t bound = in[3], base_var = 0, load_type = 0, zero_id = 0;
+    size_t first_function = in.size();
+    for (const Inst& n : insts) {
+        const uint32_t* w = &in[n.at];
+        if (n.op == OpDecorate && n.len >= 4 && w[2] == DecorationBuiltIn && w[3] == BuiltInBaseInstance)
+            base_var = w[1];
+        else if (n.op == OpFunction && first_function == in.size())
+            first_function = n.at;
+    }
+    if (!base_var) return false;
+    for (const Inst& n : insts) {
+        const uint32_t* w = &in[n.at];
+        if (n.op == OpLoad && n.len >= 4 && w[3] == base_var) {
+            load_type = w[1];
+            break;
+        }
+    }
+    if (!load_type) return false;
+    for (const Inst& n : insts) {
+        const uint32_t* w = &in[n.at];
+        if (n.op == OpConstant && n.len == 4 && w[1] == load_type && w[3] == 0) {
+            zero_id = w[2];
+            break;
+        }
+    }
+    std::vector<uint32_t> globals;
+    if (!zero_id) {
+        zero_id = bound++;
+        globals.insert(globals.end(), {(4u << 16) | OpConstant, load_type, zero_id, 0u});
+    }
+    out.assign(in.begin(), in.begin() + 5);
+    int patched = 0;
+    for (const Inst& n : insts) {
+        const uint32_t* w = &in[n.at];
+        if (n.at == first_function && !globals.empty()) out.insert(out.end(), globals.begin(), globals.end());
+        if (n.op == OpLoad && n.len >= 4 && w[3] == base_var && w[1] == load_type) {
+            out.insert(out.end(), {(4u << 16) | OpCopyObject, load_type, w[2], zero_id});
+            patched++;
+        } else {
+            out.insert(out.end(), w, w + n.len);
+        }
+    }
+    if (!patched) return false;
+    out[3] = bound;
+    return true;
+}
+
 // NVN depth mode 0 puts clip-space z in -w..w. MoltenVK offers VK_EXT_depth_clip_control, but the world map's depth
 // linearization read half the distance (issue #50, DEBUG-2.md #67). NX_CLIP_Z_PATCH=1: the extension is not used and
 // the vertex shaders map z themselves (nvn_spirv_clip.cpp). (Doing it with the viewport depth range instead clipped
@@ -119,7 +179,9 @@ bool patch_clip_z(const std::vector<uint32_t>& in, std::vector<uint32_t>& out) {
 bool depth_remap() {
     static const bool on = [] {
         const char* e = std::getenv("NX_CLIP_Z_PATCH");
-        return e && e[0] == '1';
+        bool v = e ? (e[0] == '1') : !vk_depth_clip_control();
+        if (v) log("nvn/vk: clip-z patch enabled (%s)", e ? "NX_CLIP_Z_PATCH=1" : "no VK_EXT_depth_clip_control");
+        return v;
     }();
     return on;
 }

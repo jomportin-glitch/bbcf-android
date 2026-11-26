@@ -123,9 +123,146 @@ bool staging_candidate(uint64_t size) {
 // Room for one texture's upload: a staging buffer of its own when it is big (or the submit already is), else the ring.
 // NX_STAGING_RING=1: always the ring, as before (bisecting).
 Upload texture_stage(uint64_t size) {
-    static const bool ring_only = std::getenv("NX_STAGING_RING") != nullptr;
+    static const bool ring_only = [] {
+        const char* e = std::getenv("NX_STAGING_RING");
+        return e && e[0] != '0';
+    }();
     if (!ring_only && staging_candidate(size) && staging_wanted(size)) return staging_alloc(size);
     return upload_alloc(size, 16);
+}
+
+void generate_mipmaps(VkCommandBuffer cb, GpuImage& img) {
+    if (!img.auto_mips || img.levels <= 1) return;
+    int32_t mw = int32_t(img.width), mh = int32_t(img.height);
+    for (uint32_t lv = 1; lv < img.levels; lv++) {
+        VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        b.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.image = img.image;
+        b.subresourceRange = {img.aspect, lv - 1, 1, 0, img.layers};
+        p_vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
+                               nullptr, 1, &b);
+        int32_t nw = std::max(1, mw >> 1), nh = std::max(1, mh >> 1);
+        VkImageBlit bl{};
+        bl.srcSubresource = {img.aspect, lv - 1, 0, img.layers};
+        bl.srcOffsets[1] = {mw, mh, 1};
+        bl.dstSubresource = {img.aspect, lv, 0, img.layers};
+        bl.dstOffsets[1] = {nw, nh, 1};
+        p_vkCmdBlitImage(cb, img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, img.image,
+                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl, VK_FILTER_LINEAR);
+        mw = nw, mh = nh;
+    }
+    VkImageMemoryBarrier fin[2]{};
+    fin[0].sType = fin[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    fin[0].srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    fin[0].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    fin[0].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    fin[0].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    fin[0].srcQueueFamilyIndex = fin[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    fin[0].image = img.image;
+    fin[0].subresourceRange = {img.aspect, 0, img.levels - 1, 0, img.layers};
+    fin[1].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    fin[1].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    fin[1].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    fin[1].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    fin[1].srcQueueFamilyIndex = fin[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    fin[1].image = img.image;
+    fin[1].subresourceRange = {img.aspect, img.levels - 1, 1, 0, img.layers};
+    p_vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0,
+                           nullptr, 2, fin);
+    img.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+}
+
+// Decode native BC blocks into an RGBA8 auto_mips image using GPU hardware vkCmdBlitImage (0 CPU decode cost,
+// hardware-exact colors, and simultaneous 2x box downscale when decode_shift > 0). Returns false if the GPU
+// lacks BLIT_SRC on the BC format or allocation fails, in which case the caller falls back to CPU bc_decode.
+bool blit_bc_to_image(VkCommandBuffer cb, uint32_t nvn_format, const uint8_t* blocks, uint64_t block_bytes,
+                      uint32_t src_w, uint32_t src_h, GpuImage& dst, uint32_t dst_level, uint32_t dst_layer,
+                      uint32_t dx, uint32_t dy, uint32_t dw, uint32_t dh) {
+    if (!blocks || !block_bytes || !src_w || !src_h || !dw || !dh) return false;
+    const VkFormat bc_fmt = vk_format(nvn_format);
+    if (bc_fmt == VK_FORMAT_UNDEFINED) return false;
+    VkFormatProperties fp{};
+    p_vkGetPhysicalDeviceFormatProperties(vk_physical(), bc_fmt, &fp);
+    if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT)) return false;
+
+    VkDevice dev = vk_device();
+    VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ci.imageType = VK_IMAGE_TYPE_2D;
+    ci.format = bc_fmt;
+    ci.extent = {src_w, src_h, 1};
+    ci.mipLevels = 1;
+    ci.arrayLayers = 1;
+    ci.samples = VK_SAMPLE_COUNT_1_BIT;
+    ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ci.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkImage tmp = VK_NULL_HANDLE;
+    if (p_vkCreateImage(dev, &ci, nullptr, &tmp) != VK_SUCCESS) return false;
+    VkMemoryRequirements req{};
+    p_vkGetImageMemoryRequirements(dev, tmp, &req);
+    VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    ai.allocationSize = req.size;
+    ai.memoryTypeIndex = memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    if (p_vkAllocateMemory(dev, &ai, nullptr, &mem) != VK_SUCCESS || p_vkBindImageMemory(dev, tmp, mem, 0) != VK_SUCCESS) {
+        p_vkDestroyImage(dev, tmp, nullptr);
+        if (mem) p_vkFreeMemory(dev, mem, nullptr);
+        return false;
+    }
+    defer_temp_image(tmp, mem);
+
+    Upload u = texture_stage(block_bytes);
+    if (!u.buffer || !u.ptr) return false;
+    std::memcpy(u.ptr, blocks, block_bytes);
+
+    VkImageMemoryBarrier b0{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    b0.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    b0.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    b0.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    b0.srcQueueFamilyIndex = b0.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b0.image = tmp;
+    b0.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    p_vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
+                           nullptr, 1, &b0);
+
+    VkBufferImageCopy cp{};
+    cp.bufferOffset = u.offset;
+    cp.bufferRowLength = (src_w + 3u) & ~3u;
+    cp.bufferImageHeight = (src_h + 3u) & ~3u;
+    cp.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    cp.imageExtent = {src_w, src_h, 1};
+    p_vkCmdCopyBufferToImage(cb, u.buffer, tmp, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cp);
+
+    VkImageMemoryBarrier b1{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    b1.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    b1.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    b1.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    b1.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    b1.srcQueueFamilyIndex = b1.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b1.image = tmp;
+    b1.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    p_vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
+                           nullptr, 1, &b1);
+
+    transition(cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    VkImageBlit bl{};
+    bl.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    bl.srcOffsets[1] = {int32_t(src_w), int32_t(src_h), 1};
+    bl.dstSubresource = {dst.aspect, dst_level, dst_layer, 1};
+    bl.dstOffsets[0] = {int32_t(dx), int32_t(dy), 0};
+    bl.dstOffsets[1] = {int32_t(dx + dw), int32_t(dy + dh), 1};
+    p_vkCmdBlitImage(cb, tmp, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                     1, &bl, VK_FILTER_LINEAR);
+    static bool logged = false;
+    if (!logged) {
+        logged = true;
+        log("nvn/vk: bc_automip using GPU hardware BC7 blit-decode (%ux%u -> %ux%u)", src_w, src_h, dw, dh);
+    }
+    return true;
 }
 
 }  // namespace
@@ -184,8 +321,15 @@ void upload_texture(VkCommandBuffer cb, const Texture& t, GpuImage& img, uint64_
     // NX_NO_UPLOAD_GUARD=1 too; bisecting).
     static const bool narrow = std::getenv("NX_R11G11B10_NARROW") != nullptr;
     bool widen = !narrow && t.format == 0x3f && img.format == VK_FORMAT_R16G16B16A16_SFLOAT && !img.alpha_from_r;
-    std::vector<uint8_t> linear;
+    static thread_local std::vector<uint8_t> linear;
+    linear.clear();
     std::vector<VkBufferImageCopy> copies;
+    struct LinearCapGuard {
+        std::vector<uint8_t>& v;
+        ~LinearCapGuard() {
+            if (v.capacity() > (24ull << 20)) std::vector<uint8_t>().swap(v);
+        }
+    } linear_cap_guard{linear};
     uint32_t layers = img.view_type == VK_IMAGE_VIEW_TYPE_3D ? std::max(1u, t.depth) : img.layers;
     if (img.alpha_from_r && t.stride) {  // R8 pitch-linear -> RGBA8 (255, 255, 255, R), level 0
         const uint8_t* src = reinterpret_cast<const uint8_t*>(t.memory);
@@ -211,7 +355,7 @@ void upload_texture(VkCommandBuffer cb, const Texture& t, GpuImage& img, uint64_
         p_vkCmdCopyBufferToImage(cb, u.buffer, img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
         return;
     }
-    bool decode = bc_host_decode(t.format);  // nvn_bc.cpp: no BC on this GPU
+    bool decode = img.auto_mips || bc_host_decode(t.format);  // nvn_bc.cpp: no BC on this GPU, or BC automip
     if (decode && t.stride) {
         static bool logged = false;
         if (!logged) log("nvn/vk: pitch-linear BC texture (format %#x): not decoded, cleared", t.format), logged = true;
@@ -255,31 +399,56 @@ void upload_texture(VkCommandBuffer cb, const Texture& t, GpuImage& img, uint64_
         p_vkCmdCopyBufferToImage(cb, u.buffer, img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
         return;
     }
-    auto levels = deswizzle_texture(reinterpret_cast<const uint8_t*>(t.memory), t.storage_size, img.width,
-                                    img.height, layers, img.levels, bw, bh, bytes, linear, t.block_height_gobs);
+    const uint32_t src_w = img.decode_shift ? std::max(1u, t.width) : img.width;
+    const uint32_t src_h = img.decode_shift ? std::max(1u, t.height) : img.height;
+    const uint32_t src_levels = img.auto_mips ? std::max(1u, t.levels) : img.levels;
+    auto levels = deswizzle_texture(reinterpret_cast<const uint8_t*>(t.memory), t.storage_size, src_w,
+                                    src_h, layers, src_levels, bw, bh, bytes, linear, t.block_height_gobs);
     if (levels.empty()) {
-        log("nvn/vk: texture %ux%u format %#x: could not untile (%llu bytes)", img.width, img.height, t.format,
+        log("nvn/vk: texture %ux%u format %#x: could not untile (%llu bytes)", src_w, src_h, t.format,
             (unsigned long long)t.storage_size);
         return;
     }
     if (decode) {  // every level's blocks -> texels, tightly packed, then copied as an uncompressed image
+        if (img.auto_mips && !bc_host_decode(t.format) && levels.size() == 1 && layers == 1 &&
+            img.view_type == VK_IMAGE_VIEW_TYPE_2D) {
+            uint32_t dw = img.decode_shift ? std::max(1u, levels[0].width >> img.decode_shift) : levels[0].width;
+            uint32_t dh = img.decode_shift ? std::max(1u, levels[0].height >> img.decode_shift) : levels[0].height;
+            if (blit_bc_to_image(cb, t.format, linear.data() + levels[0].offset, levels[0].layer_size,
+                                 levels[0].width, levels[0].height, img, 0, 0, 0, 0, dw, dh)) {
+                generate_mipmaps(cb, img);
+                return;
+            }
+        }
         uint32_t tb = bc_decoded_bytes(t.format), slices = img.view_type == VK_IMAGE_VIEW_TYPE_3D ? layers : img.layers;
         uint64_t total = 0;
-        for (const auto& l : levels) total += uint64_t(l.width) * l.height * slices * tb;
+        for (const auto& l : levels) {
+            uint32_t dw = img.decode_shift ? std::max(1u, l.width >> img.decode_shift) : l.width;
+            uint32_t dh = img.decode_shift ? std::max(1u, l.height >> img.decode_shift) : l.height;
+            total += uint64_t(dw) * dh * slices * tb;
+        }
         Upload u = texture_stage(total);
         uint64_t at = 0;
         for (uint32_t k = 0; k < levels.size(); k++) {
-            bc_decode(t.format, linear.data() + levels[k].offset, levels[k].width, levels[k].height, slices, u.ptr + at);
+            uint32_t dw = img.decode_shift ? std::max(1u, levels[k].width >> img.decode_shift) : levels[k].width;
+            uint32_t dh = img.decode_shift ? std::max(1u, levels[k].height >> img.decode_shift) : levels[k].height;
+            if (img.decode_shift == 1)
+                bc_decode_half(t.format, linear.data() + levels[k].offset, levels[k].width, levels[k].height, slices,
+                               u.ptr + at);
+            else
+                bc_decode(t.format, linear.data() + levels[k].offset, levels[k].width, levels[k].height, slices,
+                          u.ptr + at);
             VkBufferImageCopy r{};
             r.bufferOffset = u.offset + at;
             r.imageSubresource = {img.aspect, k, 0, img.view_type == VK_IMAGE_VIEW_TYPE_3D ? 1u : img.layers};
-            r.imageExtent = {levels[k].width, levels[k].height, img.view_type == VK_IMAGE_VIEW_TYPE_3D ? layers : 1u};
+            r.imageExtent = {dw, dh, img.view_type == VK_IMAGE_VIEW_TYPE_3D ? layers : 1u};
             copies.push_back(r);
-            at += uint64_t(levels[k].width) * levels[k].height * slices * tb;
+            at += uint64_t(dw) * dh * slices * tb;
         }
         transition(cb, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         p_vkCmdCopyBufferToImage(cb, u.buffer, img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, uint32_t(copies.size()),
                                  copies.data());
+        generate_mipmaps(cb, img);
         return;
     }
     if (astc_decoded(t.format)) {  // RGBA8 texels from here on
@@ -319,16 +488,31 @@ bool upload_region(VkCommandBuffer cb, const Texture& t, GpuImage& img, uint32_t
     // The source is laid out for the region as given; what lies past the level's edge is not copied.
     const uint32_t w = uint32_t(std::max(region[3], 1)), h = uint32_t(std::max(region[4], 1));
     const uint32_t d = uint32_t(std::max(region[5], 1));
-    if (x >= lw || y >= lh) return true;
+    const uint32_t dx = img.decode_shift ? (x >> img.decode_shift) : x;
+    const uint32_t dy = img.decode_shift ? (y >> img.decode_shift) : y;
+    const uint32_t dw = img.decode_shift ? std::max(1u, w >> img.decode_shift) : w;
+    const uint32_t dh = img.decode_shift ? std::max(1u, h >> img.decode_shift) : h;
+    if (dx >= lw || dy >= lh) return true;
     const uint64_t blocks = uint64_t((w + bw - 1) / bw) * ((h + bh - 1) / bh) * d;
     const uint32_t host_bytes = vk_block_bytes(img.format) ? vk_block_bytes(img.format) : bytes;
     const bool widen = t.format == 0x3f && img.format == VK_FORMAT_R16G16B16A16_SFLOAT && !img.alpha_from_r;
+    if (img.auto_mips && !bc_host_decode(t.format) && !is3d && d == 1) {
+        const uint32_t layer = std::min(z + layer0, img.layers - 1);
+        const uint32_t copy_w = std::min(dw, lw - dx), copy_h = std::min(dh, lh - dy);
+        if (blit_bc_to_image(cb, t.format, src, blocks * bytes, w, h, img, level, layer, dx, dy, copy_w, copy_h)) {
+            if (level == 0) generate_mipmaps(cb, img);
+            return true;
+        }
+    }
     Upload u;
     uint32_t texel_w = bw, texel_h = bh;  // the staged data's block, in texels
-    if (bc_host_decode(t.format)) {
+    if (img.auto_mips || bc_host_decode(t.format)) {
         uint32_t tb = bc_decoded_bytes(t.format);
-        u = texture_stage(uint64_t(w) * h * d * tb);
-        bc_decode(t.format, src, w, h, d, u.ptr);
+        u = texture_stage(uint64_t(dw) * dh * d * tb);
+        if (img.decode_shift == 1)
+            bc_decode_half(t.format, src, w, h, d, u.ptr);
+        else
+            bc_decode(t.format, src, w, h, d, u.ptr);
         texel_w = texel_h = 1;
     } else if (astc_decoded(t.format)) {
         u = texture_stage(uint64_t(w) * h * d * 4);
@@ -353,17 +537,18 @@ bool upload_region(VkCommandBuffer cb, const Texture& t, GpuImage& img, uint32_t
     }
     VkBufferImageCopy r{};
     r.bufferOffset = u.offset;
-    r.bufferRowLength = (w + texel_w - 1) / texel_w * texel_w;
-    r.bufferImageHeight = (h + texel_h - 1) / texel_h * texel_h;
+    r.bufferRowLength = (dw + texel_w - 1) / texel_w * texel_w;
+    r.bufferImageHeight = (dh + texel_h - 1) / texel_h * texel_h;
     VkImageAspectFlags aspect = img.aspect == (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)
                                     ? VkImageAspectFlags(VK_IMAGE_ASPECT_DEPTH_BIT)
                                     : img.aspect;
     uint32_t layer = is3d ? 0 : std::min(z + layer0, img.layers - 1);
     r.imageSubresource = {aspect, level, layer, is3d ? 1u : std::min(d, img.layers - layer)};
-    r.imageOffset = {int32_t(x), int32_t(y), is3d ? int32_t(z) : 0};
-    r.imageExtent = {std::min(w, lw - x), std::min(h, lh - y), is3d ? d : 1u};
+    r.imageOffset = {int32_t(dx), int32_t(dy), is3d ? int32_t(z) : 0};
+    r.imageExtent = {std::min(dw, lw - dx), std::min(dh, lh - dy), is3d ? d : 1u};
     transition(cb, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     p_vkCmdCopyBufferToImage(cb, u.buffer, img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
+    if (level == 0) generate_mipmaps(cb, img);
     return true;
 }
 

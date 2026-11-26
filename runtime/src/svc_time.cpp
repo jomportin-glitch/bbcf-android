@@ -53,6 +53,7 @@ std::shared_ptr<KSharedMemory> time_shared_memory() {
         auto s = make_shared_memory("time", 0x1000);
         uint64_t p = s->host;
         // LockFreeAtomicType<SteadyClockContext> at 0x0: u32 counter, pad, value[2] {u64 internal_offset; uuid}
+        st<uint32_t>(p + 0x0, 2);
         for (int k = 0; k < 2; k++) {
             st<uint64_t>(p + 0x8 + k * 0x18, 0);
             st<uint64_t>(p + 0x10 + k * 0x18, kSourceLo);
@@ -60,7 +61,8 @@ std::shared_ptr<KSharedMemory> time_shared_memory() {
         }
         // Local (0x38) and network (0x80) system clocks: {s64 offset; {s64 time_point; uuid}}
         int64_t offset = unix_now() - steady_seconds();
-        for (uint64_t base : {0x38ull, 0x80ull})
+        for (uint64_t base : {0x38ull, 0x80ull}) {
+            st<uint32_t>(p + base, 2);
             for (int k = 0; k < 2; k++) {
                 uint64_t v = p + base + 8 + k * 0x20;
                 st<int64_t>(v, offset);
@@ -68,6 +70,7 @@ std::shared_ptr<KSharedMemory> time_shared_memory() {
                 st<uint64_t>(v + 16, kSourceLo);
                 st<uint64_t>(v + 24, kSourceHi);
             }
+        }
         return s;
     }();
     return shm;

@@ -129,11 +129,24 @@ static void set_user_exception_handler(CPU& c) {
     c.x[0] = 0;
 }
 
-// Some titles explicitly abort if Horizon reports virtual-address-memory mode enabled.
-// The Android NCE runtime does not emulate VAMM's reserved address-space layout, so report it disabled.
+// Only titles with a non-zero main.npdm SystemResourceSize (VAMM enabled, e.g. UE4 games) initialize
+// sdk's VammManager; others (e.g. P4AU) explicitly abort if Horizon reports virtual-address-memory enabled.
 static void is_virtual_address_memory_enabled(CPU& c) {
-    log("HLE nn::os::IsVirtualAddressMemoryEnabled -> false (Android NCE has no VAMM reservation)");
-    c.x[0] = 0;
+    static const uint64_t real = find_symbol("_ZN2nn2os29IsVirtualAddressMemoryEnabledEv");
+    const uint64_t sys_res = system_resource_size();
+    if (sys_res) {
+        if (real) call(c, real);
+        else c.x[0] = 1;
+    } else {
+        c.x[0] = 0;
+    }
+    static bool logged = false;
+    if (!logged) {
+        logged = true;
+        log("HLE nn::os::IsVirtualAddressMemoryEnabled -> %llu (%s, sys_res=%#llx)",
+            (unsigned long long)c.x[0], (sys_res && real) ? "sdk" : (sys_res ? "fallback" : "no VAMM"),
+            (unsigned long long)sys_res);
+    }
 }
 
 uint64_t hle_address_or(const char* name, HleFn fallback) {

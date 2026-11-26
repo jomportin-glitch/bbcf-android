@@ -36,6 +36,7 @@
 #include <fstream>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -325,6 +326,75 @@ struct IndirectStorage : Storage {
     }
 };
 
+bool lz4_decompress(const uint8_t* src, size_t n, uint8_t* dst, size_t cap);
+
+// Compressed section data level (Horizon 14.0.0+ CompressionInfo BKTR at fs header +0x178).
+struct CompressedStorage : Storage {
+    const Storage* raw = nullptr;
+    std::vector<uint64_t> v, p;
+    std::vector<uint8_t> type;
+    std::vector<uint32_t> psz;
+
+    struct CacheSlot {
+        uint64_t idx = ~0ull;
+        uint64_t stamp = 0;
+        std::vector<uint8_t> buf;
+    };
+    mutable std::mutex mu;
+    mutable std::array<CacheSlot, 8> cache{};
+    mutable uint64_t clock = 0;
+
+    void read(uint64_t off, void* dst, size_t n) const override {
+        if (off + n > size) fail("read past the end of the compressed section");
+        uint8_t* out = static_cast<uint8_t*>(dst);
+        std::vector<uint8_t> comp_buf;
+        while (n) {
+            size_t i = size_t(std::upper_bound(v.begin(), v.end(), off) - v.begin());
+            if (i == 0) fail("compressed section: no entry for offset %llu", (unsigned long long)off);
+            i--;
+            uint64_t vstart = v[i];
+            uint64_t vend = i + 1 < v.size() ? v[i + 1] : size;
+            uint64_t in = off - vstart;
+            size_t m = size_t(std::min<uint64_t>(n, vend - off));
+            uint8_t t = type[i];
+            if (t == 0) {
+                raw->read(p[i] + in, out, m);
+            } else if (t == 1) {
+                std::memset(out, 0, m);
+            } else if (t == 3) {
+                size_t blk_sz = size_t(vend - vstart);
+                std::lock_guard lk(mu);
+                CacheSlot* hit = nullptr;
+                CacheSlot* lru = &cache[0];
+                for (CacheSlot& s : cache) {
+                    if (s.idx == i) {
+                        hit = &s;
+                        break;
+                    }
+                    if (s.stamp < lru->stamp) lru = &s;
+                }
+                if (!hit) {
+                    if (psz[i] == 0 || p[i] + psz[i] > raw->size)
+                        fail("compressed section: bad LZ4 block %zu (off %llu, size %u)", i,
+                             (unsigned long long)p[i], psz[i]);
+                    comp_buf.resize(psz[i]);
+                    raw->read(p[i], comp_buf.data(), comp_buf.size());
+                    lru->buf.resize(blk_sz);
+                    if (!lz4_decompress(comp_buf.data(), comp_buf.size(), lru->buf.data(), blk_sz))
+                        fail("compressed section: LZ4 block %zu failed to decompress", i);
+                    lru->idx = i;
+                    hit = lru;
+                }
+                hit->stamp = ++clock;
+                std::memcpy(out, hit->buf.data() + in, m);
+            } else {
+                fail("compressed section: unsupported compression type %u", t);
+            }
+            out += m, off += m, n -= m;
+        }
+    }
+};
+
 // ---- keys ----
 
 struct Keys {
@@ -461,8 +531,9 @@ struct Section {
     uint8_t upper[8];
     uint8_t partition() const { return fs[2]; }
     uint8_t crypt() const { return fs[4]; }
-    bool is_patch() const { return rd32(fs + 0x110) == 0x52544B42 && rd32(fs + 0x118) > 0; }   // indirect "BKTR"
-    bool is_sparse() const { return rd32(fs + 0x158) == 0x52544B42 && rd32(fs + 0x160) > 0; }  // sparse "BKTR"
+    bool is_patch() const { return rd32(fs + 0x110) == 0x52544B42 && rd32(fs + 0x118) > 0; }       // indirect "BKTR"
+    bool is_sparse() const { return rd32(fs + 0x158) == 0x52544B42 && rd32(fs + 0x160) > 0; }      // sparse "BKTR"
+    bool is_compressed() const { return rd32(fs + 0x188) == 0x52544B42 && rd32(fs + 0x190) > 0; }  // compression "BKTR"
 };
 
 struct Nca {
@@ -651,6 +722,51 @@ Storage* patched_section(Nca& n, int i, Storage* base) {
     in->size = ti.end;
     if (in->v.empty() || in->v[0] != 0) fail("%s: indirect table does not start at 0", n.name.c_str());
     n.owned.push_back(std::move(in));
+    return n.owned.back().get();
+}
+
+// Wrap a RomFS section's IVFC data level, decompressing it via CompressionInfo if compressed.
+const Storage* romfs_data_storage(Nca& n, int i, const Storage* raw_sec, uint64_t& level_off, uint64_t& level_size) {
+    const Section& s = n.sec[i];
+    const uint8_t* fs = s.fs;
+    const uint8_t* iv = fs + 0x8;
+    if (rd32(iv) != 0x43465649) fail("%s: RomFS section without an IVFC header", n.name.c_str());
+    uint32_t levels = rd32(iv + 0xC);
+    if (levels < 2 || levels > 7) fail("%s: IVFC with %u levels", n.name.c_str(), levels);
+    const uint8_t* lv = iv + 0x10 + 0x18 * (levels - 2);
+    uint64_t lv_off = rd64(lv), lv_size = rd64(lv + 8);
+    if (lv_off + lv_size > raw_sec->size) fail("%s: RomFS lies outside its section", n.name.c_str());
+    if (!s.is_compressed()) {
+        level_off = lv_off;
+        level_size = lv_size;
+        return raw_sec;
+    }
+    uint64_t comp_off = rd64(fs + 0x178), comp_size = rd64(fs + 0x180);
+    int32_t comp_count = int32_t(rd32(fs + 0x190));
+    auto sub = std::make_unique<SubStorage>(raw_sec, lv_off, lv_size);
+    if (comp_off + comp_size > sub->size) fail("%s: compression table outside RomFS data level", n.name.c_str());
+    std::vector<uint8_t> table(comp_size);
+    sub->read(comp_off, table.data(), table.size());
+    BucketTree tc = parse_bucket_tree(table, 0x18, comp_count, "compression table");
+    auto cs = std::make_unique<CompressedStorage>();
+    cs->raw = sub.get();
+    cs->size = tc.end;
+    cs->v.reserve(size_t(comp_count));
+    cs->p.reserve(size_t(comp_count));
+    cs->type.reserve(size_t(comp_count));
+    cs->psz.reserve(size_t(comp_count));
+    for (int32_t e = 0; e < comp_count; e++) {
+        const uint8_t* p = tc.entry(size_t(e));
+        cs->v.push_back(rd64(p));
+        cs->p.push_back(rd64(p + 8));
+        cs->type.push_back(p[16]);
+        cs->psz.push_back(rd32(p + 20));
+    }
+    if (cs->v.empty() || cs->v[0] != 0) fail("%s: compression table does not start at 0", n.name.c_str());
+    level_off = 0;
+    level_size = cs->size;
+    n.owned.push_back(std::move(sub));
+    n.owned.push_back(std::move(cs));
     return n.owned.back().get();
 }
 
@@ -1502,16 +1618,10 @@ struct RomFsData {
     }
 };
 
-void parse_romfs_data(const Storage* st, const uint8_t* fs, const std::string& name, RomFsData& out) {
-    const uint8_t* iv = fs + 0x8;
-    if (rd32(iv) != 0x43465649) fail("%s: RomFS section without an IVFC header", name.c_str());
-    uint32_t levels = rd32(iv + 0xC);
-    if (levels < 2 || levels > 7) fail("%s: IVFC with %u levels", name.c_str(), levels);
-    const uint8_t* lv = iv + 0x10 + 0x18 * (levels - 2);
-    out.storage = st;
-    out.level_off = rd64(lv);
-    out.level_size = rd64(lv + 8);
-    if (out.level_off + out.level_size > st->size) fail("%s: RomFS lies outside its section", name.c_str());
+void parse_romfs_data(Nca& n, int sec, const Storage* raw_sec, RomFsData& out) {
+    const std::string& name = n.name;
+    out.storage = romfs_data_storage(n, sec, raw_sec, out.level_off, out.level_size);
+    const Storage* st = out.storage;
     uint8_t rh[0x50];
     st->read(out.level_off, rh, sizeof rh);
     uint64_t dir_off = rd64(rh + 0x18), dir_size = rd64(rh + 0x20), file_off = rd64(rh + 0x38), file_size = rd64(rh + 0x40);
@@ -1732,7 +1842,7 @@ bool inspect_content(const std::vector<InputFile>& inputs, ContentSummary& out, 
             if (sec >= 0) {
                 Storage* st = plain_section(*n, sec);
                 RomFsData tmp;
-                parse_romfs_data(st, n->sec[sec].fs, n->name, tmp);
+                parse_romfs_data(*n, sec, st, tmp);
             }
             aoc_set.insert(n->title_id);
         }
@@ -1843,20 +1953,20 @@ std::unique_ptr<GameImage> GameImage::open(const std::vector<InputFile>& inputs,
             fail("%s holds only part of the game (the rest comes with its update): install the update NSP", b.name.c_str());
         Storage* base_sec = b.sec[base_romfs].is_sparse() ? sparse_section(b, base_romfs) : plain_section(b, base_romfs);
         const Storage* romfs_sec = base_sec;
-        const uint8_t* romfs_fs = b.sec[base_romfs].fs;
-        std::string romfs_name = b.name;
+        Nca* romfs_nca = &b;
+        int romfs_sec_idx = base_romfs;
         if (im.patch && patch_romfs >= 0) {
             if (im.patch->sec[patch_romfs].is_patch()) {
                 romfs_sec = patched_section(*im.patch, patch_romfs, base_sec);
             } else {
                 romfs_sec = plain_section(*im.patch, patch_romfs);
             }
-            romfs_fs = im.patch->sec[patch_romfs].fs;
-            romfs_name = im.patch->name;
+            romfs_nca = im.patch.get();
+            romfs_sec_idx = patch_romfs;
         } else if (b.sec[base_romfs].is_sparse()) {
             fail("%s holds only part of the game; the update has no patch RomFS", b.name.c_str());
         }
-        parse_romfs_data(romfs_sec, romfs_fs, romfs_name, im.romfs);
+        parse_romfs_data(*romfs_nca, romfs_sec_idx, romfs_sec, im.romfs);
 
         // Add-On Content (DLC / PublicData NCAs) matching this title's AOC base ID.
         const uint64_t aoc_base = app + 0x1000ull;
@@ -1871,7 +1981,7 @@ std::unique_ptr<GameImage> GameImage::open(const std::vector<InputFile>& inputs,
                 if (n->sec[i].present && n->sec[i].partition() == 0) sec = i;
             if (sec >= 0) {
                 Storage* st = plain_section(*n, sec);
-                parse_romfs_data(st, n->sec[sec].fs, n->name, ad.romfs);
+                parse_romfs_data(*n, sec, st, ad.romfs);
             } else {
                 ad.romfs.entries[""] = Entry{0, 0, true};
             }

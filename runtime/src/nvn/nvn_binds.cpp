@@ -72,6 +72,48 @@ void BindTextures(CPU& c) {
     }
 }
 
+void BindSeparateTexture(CPU& c) {
+    Cmd cmd{Cmd::BindSeparateTexture};
+    cmd.i[0] = int32_t(c.x[1]), cmd.i[1] = int32_t(c.x[2]);
+    cmd.a[0] = c.x[3];
+    record(c.x[0], cmd);
+}
+
+void BindSeparateTextures(CPU& c) {
+    int32_t stage = int32_t(c.x[1]), first = int32_t(c.x[2]), count = int32_t(c.x[3]);
+    for (int32_t k = 0; k < count && c.x[4]; k++) {
+        Cmd cmd{Cmd::BindSeparateTexture};
+        cmd.i[0] = stage, cmd.i[1] = first + k;
+        cmd.a[0] = ld<uint64_t>(c.x[4] + 8ull * k);
+        record(c.x[0], cmd);
+    }
+}
+
+void BindSeparateSampler(CPU& c) {
+    Cmd cmd{Cmd::BindSeparateSampler};
+    cmd.i[0] = int32_t(c.x[1]), cmd.i[1] = int32_t(c.x[2]);
+    cmd.a[0] = c.x[3];
+    record(c.x[0], cmd);
+}
+
+void BindSeparateSamplers(CPU& c) {
+    int32_t stage = int32_t(c.x[1]), first = int32_t(c.x[2]), count = int32_t(c.x[3]);
+    for (int32_t k = 0; k < count && c.x[4]; k++) {
+        Cmd cmd{Cmd::BindSeparateSampler};
+        cmd.i[0] = stage, cmd.i[1] = first + k;
+        cmd.a[0] = ld<uint64_t>(c.x[4] + 8ull * k);
+        record(c.x[0], cmd);
+    }
+}
+
+void ClearBuffer(CPU& c) {
+    Cmd cmd{Cmd::ClearBuffer};
+    cmd.a[0] = c.x[1];
+    cmd.a[1] = c.x[2];
+    cmd.n = uint32_t(c.x[3]);
+    record(c.x[0], cmd);
+}
+
 void BindVertexBuffers(CPU& c) {
     int32_t first = int32_t(c.x[1]), count = int32_t(c.x[2]);
     for (int32_t k = 0; k < count && c.x[3]; k++) {
@@ -177,6 +219,13 @@ NX_HLE("nvnCommandBufferBindStorageBuffers", BindStorageBuffers);
 NX_HLE("nvnCommandBufferBindStorageBuffersDeferred", bind_deferred<3>);
 NX_HLE("nvnCommandBufferBindTextures", BindTextures);
 NX_HLE("nvnCommandBufferBindTexturesDeferred", bind_deferred<0>);
+NX_HLE("nvnCommandBufferBindSeparateTexture", BindSeparateTexture);
+NX_HLE("nvnCommandBufferBindSeparateTextures", BindSeparateTextures);
+NX_HLE("nvnCommandBufferBindSeparateTexturesDeferred", BindSeparateTextures);
+NX_HLE("nvnCommandBufferBindSeparateSampler", BindSeparateSampler);
+NX_HLE("nvnCommandBufferBindSeparateSamplers", BindSeparateSamplers);
+NX_HLE("nvnCommandBufferBindSeparateSamplersDeferred", BindSeparateSamplers);
+NX_HLE("nvnCommandBufferClearBuffer", ClearBuffer);
 NX_HLE("nvnCommandBufferBindVertexBuffers", BindVertexBuffers);
 NX_HLE("nvnCommandBufferSetViewports", SetViewports);
 NX_HLE("nvnCommandBufferSetScissors", SetScissors);

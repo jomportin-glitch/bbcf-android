@@ -75,9 +75,19 @@ bool pending_slots(const Targets& t, int slot[9]) {
         if (slot[k] < 0) return false;
     }
     if (g_pending.ds) {
-        if (t.depth != p.depth || t.views.level[8] != p.views.level[8] || t.views.layer[8] != p.views.layer[8])
+        if (t.depth == p.depth && t.views.level[8] == p.views.level[8] && t.views.layer[8] == p.views.layer[8]) {
+            slot[8] = 8;
+        } else if (detach_unused_depth() && !t.depth && g_pending.colors) {
+            // Color pass with unused depth detached: apply color clears as loadOps and keep depth clear deferred.
+            if (t.color_count != p.color_count) return false;
+            for (uint32_t k = 0; k < t.color_count; k++)
+                if (t.colors[k] != p.colors[k] || t.views.level[k] != p.views.level[k] ||
+                    t.views.layer[k] != p.views.layer[k] || t.views.format[k] != p.views.format[k])
+                    return false;
+            return true;
+        } else {
             return false;
-        slot[8] = 8;
+        }
     }
     if (targets_same(t, p)) return true;
     // NX_CLEARS_SUBSET=1: also a pass on more targets with the same area. It measured no faster (GPU 13.7 against
@@ -91,8 +101,14 @@ bool pending_slots(const Targets& t, int slot[9]) {
 }  // namespace
 
 bool clears_pending_other(const Targets& t) {
+    if (!g_pending.on) return false;
+    if (detach_unused_depth() && !g_pending.colors && g_pending.ds && !t.depth) return false;
     int slot[9];
-    return g_pending.on && !pending_slots(t, slot);
+    return !pending_slots(t, slot);
+}
+
+void clears_discard_unused_depth() {
+    if (g_pending.on && !g_pending.colors && g_pending.ds) g_pending.on = false;
 }
 
 uint32_t clears_apply(const Targets& t, VkRenderingAttachmentInfo* colors, VkRenderingAttachmentInfo& depth,
@@ -106,13 +122,15 @@ uint32_t clears_apply(const Targets& t, VkRenderingAttachmentInfo* colors, VkRen
             colors[slot[k]].clearValue = g_pending.color[k];
             cleared |= 1u << slot[k];
         }
-    if (g_pending.ds && depth.imageView) {
+    if (g_pending.ds && slot[8] == 8 && depth.imageView) {
         depth.clearValue = stencil.clearValue = g_pending.depth;
         if (g_pending.ds & VK_IMAGE_ASPECT_DEPTH_BIT) depth.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
         if (g_pending.ds & VK_IMAGE_ASPECT_STENCIL_BIT) stencil.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
         cleared |= 1u << 8;
+        g_pending.ds = 0;
     }
-    g_pending.on = false;
+    g_pending.colors = 0;
+    if (!g_pending.ds) g_pending.on = false;
     g_as_load++;
     return cleared;
 }
@@ -148,26 +166,35 @@ bool clears_transfer(VkCommandBuffer cb, const Targets& t) {
         if (d && (d->aspect & g_pending.ds) != g_pending.ds) return false;
         imgs[8] = d;
     }
+    const VkImageLayout clear_layout = optimal_rt_layout() ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
     for (uint32_t k = 0; k < 9; k++) {
         GpuImage* img = imgs[k];
         if (!img) continue;
-        transition(cb, *img, VK_IMAGE_LAYOUT_GENERAL);  // as begin_rendering: rendered images stay GENERAL
+        transition(cb, *img, clear_layout);
         img->rendered = true;
         uint32_t level = std::min<uint32_t>(t.views.level[k], img->levels - 1);
         uint32_t layer = std::min<uint32_t>(t.views.layer[k], img->layers - 1);
         if (k < 8) {
             VkImageSubresourceRange r{VK_IMAGE_ASPECT_COLOR_BIT, level, 1, layer, 1};
-            p_vkCmdClearColorImage(cb, img->image, VK_IMAGE_LAYOUT_GENERAL, &g_pending.color[k].color, 1, &r);
+            p_vkCmdClearColorImage(cb, img->image, clear_layout, &g_pending.color[k].color, 1, &r);
         } else {
             VkImageSubresourceRange r{g_pending.ds, level, 1, layer, 1};
-            p_vkCmdClearDepthStencilImage(cb, img->image, VK_IMAGE_LAYOUT_GENERAL, &g_pending.depth.depthStencil, 1, &r);
+            p_vkCmdClearDepthStencilImage(cb, img->image, clear_layout, &g_pending.depth.depthStencil, 1, &r);
         }
     }
-    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-    mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-    p_vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, nullptr,
-                           0, nullptr);
+    if (optimal_rt_layout()) {
+        for (uint32_t k = 0; k < 9; k++) {
+            if (!imgs[k]) continue;
+            transition(cb, *imgs[k],
+                       k < 8 ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+        }
+    } else {
+        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+        p_vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, nullptr,
+                               0, nullptr);
+    }
     g_pending.on = false;
     g_transfer++;
     return true;
@@ -204,6 +231,8 @@ void draw_clear(VkCommandBuffer cb, const Targets& t, const Cmd& c) {
     GpuImage* img = guest ? image_of(guest) : nullptr;
     if (!img || color != (img->aspect == VK_IMAGE_ASPECT_COLOR_BIT)) return;
     if (color && !(c.mask & 0xF)) return;  // no channel enabled
+    if (render_skipped() && !replay::target_must_not_skip(img)) return;
+    frame_mark_gpu_work();
     VkClearAttachment a{};
     if (color) {
         a.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, a.colorAttachment = c.n;
@@ -235,6 +264,13 @@ void draw_clear(VkCommandBuffer cb, const Targets& t, const Cmd& c) {
             int32_t rx = rect.offset.x, rw = int32_t(rect.extent.width);
             uw_span(rx, rw, full.width);
             rect.offset.x = rx, rect.extent.width = uint32_t(rw);
+        } else if (img->res_scale < 0.999f) {
+            int32_t rx = std::max(0, s[0]), rw = std::max(0, s[2]);
+            int32_t ry = std::max(0, s[1]), rh = std::max(0, s[3]);
+            res_scale_span(rx, rw, img->res_scale, full.width);
+            res_scale_span(ry, rh, img->res_scale, full.height);
+            if (rw <= 0 || rh <= 0) return;
+            rect = {{rx, ry}, {uint32_t(rw), uint32_t(rh)}};
         }
     }
     bool scissored =
@@ -271,13 +307,14 @@ void draw_clear(VkCommandBuffer cb, const Targets& t, const Cmd& c) {
         // The pass is smaller than this target (a larger shared depth buffer): clear all of it, outside the pass.
         g_scissor_lost += scissored, g_mask_fallback += masked;
         draw_end_rendering(cb, 4);
-        transition(cb, *img, VK_IMAGE_LAYOUT_GENERAL);
+        const VkImageLayout cl = optimal_rt_layout() ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
+        transition(cb, *img, cl);
         VkImageSubresourceRange r{a.aspectMask, std::min<uint32_t>(level, img->levels - 1), 1,
                                   std::min<uint32_t>(color ? t.views.layer[c.n] : t.views.layer[8], img->layers - 1), 1};
         if (color)
-            p_vkCmdClearColorImage(cb, img->image, VK_IMAGE_LAYOUT_GENERAL, &a.clearValue.color, 1, &r);
+            p_vkCmdClearColorImage(cb, img->image, cl, &a.clearValue.color, 1, &r);
         else
-            p_vkCmdClearDepthStencilImage(cb, img->image, VK_IMAGE_LAYOUT_GENERAL, &a.clearValue.depthStencil, 1, &r);
+            p_vkCmdClearDepthStencilImage(cb, img->image, cl, &a.clearValue.depthStencil, 1, &r);
         return;
     }
     if (masked && mask_clear(cb, t, c.n, c.mask & 0xF, c.f, rect)) {

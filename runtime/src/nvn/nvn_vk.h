@@ -3,6 +3,7 @@
 #pragma once
 
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "nvn.h"
@@ -33,7 +34,11 @@ struct GpuImage {
     bool alpha_from_r = false;
     uint32_t nvn_format = 0;  // the texture's NVN format
     bool uw = false;          // NX_ULTRAWIDE: a widened render target (nvn_ultrawide.cpp)
+    float res_scale = 1.0f;   // NX_RENDER_RES downscale factor (< 1.0 when downscaled)
     bool cube_compat = false; // Square 2D_ARRAY with 6n layers may be sampled as a cube map
+    bool auto_mips = false;   // NX_BC_AUTOMIP: GPU-generated mipchain for decoded L1 BC textures
+    uint32_t decode_shift = 0; // NX_BC_AUTOMIP: log2 downscale applied during CPU BC decode (0 or 1)
+    uint64_t pool_gen = 0;    // bumped when recycled via g_image_pool so stale g_live_images weak_ptrs never alias
 };
 
 VkDevice vk_device();
@@ -94,7 +99,11 @@ VkFormat bc_decoded_format(uint32_t nvn_format);  // what it is stored as instea
 uint32_t bc_decoded_bytes(uint32_t nvn_format);   // bytes per texel of that
 void bc_decode(uint32_t nvn_format, const uint8_t* blocks, uint32_t width, uint32_t height, uint32_t slices,
                uint8_t* out);  // tightly packed blocks -> tightly packed texels
+void bc_decode_half(uint32_t nvn_format, const uint8_t* blocks, uint32_t src_w, uint32_t src_h, uint32_t slices,
+                    uint8_t* out);  // 2x2 box-filtered decode into (max(1, src_w>>1) x max(1, src_h>>1))
 bool bc_view_format(const GpuImage& img, uint32_t nvn, VkFormat& out);  // a view of a decoded image
+bool optimal_rt_layout();   // NX_OPTIMAL_RT_LAYOUT=1: COLOR_ATTACHMENT_OPTIMAL / SHADER_READ_ONLY_OPTIMAL (UBWC)
+bool detach_unused_depth(); // NX_DETACH_UNUSED_DEPTH=1: omit depth attachment when depth/stencil test & write are off
 
 // Per-submit upload memory (host visible, coherent), reset at every submit: data the replayed commands read from
 // guest memory is copied here at replay time (vertex, index, uniform, storage data, texture staging).
@@ -106,11 +115,15 @@ struct Upload {
 // What it is bound as, and GPU copies within it and dispatch arguments read from it (nvn_written.cpp).
 constexpr VkBufferUsageFlags kUploadUsage =
     VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
-    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT |
+    VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
     VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
 Upload upload_alloc(uint64_t size, uint64_t align);
 // nvn_frames.cpp: a buffer of its own for one big texture upload, freed when the submit being recorded retires.
 Upload staging_alloc(uint64_t size);
+Upload staging_spill(uint64_t size);        // dedicated per-submit upload buffer; {} on failure (no recursion)
+void defer_buffer_view(VkBufferView view);  // freed when the submit being recorded retires
+void defer_temp_image(VkImage image, VkDeviceMemory memory);  // freed when the submit being recorded retires
 // nvn_pipeline_cache.cpp: the on-disk pipeline cache, and the cost of what the replay creates (logged per window).
 VkPipelineCache pipeline_cache();
 void pipeline_cache_save();
@@ -143,6 +156,9 @@ struct WriteBack {
 };
 void apply_write_back(const WriteBack& w);  // nvn_written.cpp
 void write_back_log(uint64_t frames);       // nvn_written.cpp: their volume and time per frame
+bool written_overlaps_host_range(uint64_t host, uint64_t size);
+void written_release_host_range(uint64_t host, uint64_t size);
+void written_invalidate_host_range(uint64_t host, uint64_t size);
 std::vector<WriteBack> draw_take_write_backs();  // nvn_draw.cpp: this submit's, for an asynchronous submit
 void debug_dump_textures(uint64_t frame);  // nvn_debug.cpp: NX_DUMP_TEXTURES and the requested ones
 void debug_dump_requested(uint64_t n);      // nvn_debug.cpp: NX_DUMP_ON_TARGET / NX_DUMP_ON_FS
@@ -156,6 +172,7 @@ bool pipelined();  // NX_PIPELINED: fences not waited for, write-backs copied be
 // The extensions and memory types that the Android performance plan depends on, logged once (nvn_caps.cpp).
 void log_device_caps(VkPhysicalDevice physical, const std::vector<VkExtensionProperties>& extensions);
 uint32_t upload_memory_type(uint32_t bits);
+bool upload_ring_cached();
 bool native_r11g11b10();
 bool ubwc_flags();  // MUTABLE_FORMAT only with a format list (nvn_caps.cpp; Android)  // NVN 0x3f as B10G11R11_UFLOAT (nvn_caps.cpp; Android)  // the upload ring's memory type (nvn_caps.cpp)
 void frame_init(VkCommandPool pool, uint32_t family, VkBuffer ring, uint8_t* ring_ptr, uint64_t ring_size);
@@ -163,6 +180,9 @@ VkCommandBuffer frame_begin(bool replay);  // NX_ASYNC_GPU, replay: submits with
 VkSemaphore frame_acquire_semaphore();
 VkSemaphore frame_rendered_semaphore(uint32_t image);
 void frame_submit(VkSemaphore wait, VkSemaphore signal, std::vector<WriteBack> write_backs, bool wait_done);
+void frame_mark_gpu_work();
+bool frame_has_gpu_work();
+void frame_abort_empty();
 void frame_wait_all();
 uint64_t frame_upload_used();
 uint64_t frame_ring_size();  // the slots' upload ring (0: synchronous submits, no ring)
@@ -191,6 +211,21 @@ void frame_log(uint64_t frames);  // the mode's counters, with the timing log
 void free_retired_images(uint64_t completed);
 // A GPU-written image of a destroyed texture with the same memory and shape (nvn_frames.cpp), or null.
 std::shared_ptr<GpuImage> reuse_image(const Texture& t);  // images of textures destroyed before submit `completed` + 1
+// Retired VkImage pool keyed by exact Vulkan creation shape (avoids vkCreateImage/vkAllocateMemory churn for transient HUD/WriteTexels textures).
+struct ImagePoolKey {
+    VkFormat format = VK_FORMAT_UNDEFINED;
+    uint32_t nvn_format = 0, width = 0, height = 0, depth = 0, levels = 0, layers = 0;
+    VkImageViewType view_type = VK_IMAGE_VIEW_TYPE_2D;
+    VkImageAspectFlags aspect = 0;
+    uint32_t swizzle = 0;
+    uint8_t flags = 0;  // bit0 storage, bit1 mutable_format, bit2 cube_compat, bit3 alpha_from_r
+    bool operator<(const ImagePoolKey& o) const {
+        return std::tie(format, nvn_format, width, height, depth, levels, layers, view_type, aspect, swizzle, flags) <
+               std::tie(o.format, o.nvn_format, o.width, o.height, o.depth, o.levels, o.layers, o.view_type, o.aspect,
+                        o.swizzle, o.flags);
+    }
+};
+std::shared_ptr<GpuImage> pop_pooled_image(const ImagePoolKey& key);
 
 // nvn_debug.cpp: NX_DUMP_FRAMES, the presented texture read back (recorded into the present's command buffer, written
 // after its fence).
@@ -327,6 +362,7 @@ bool origin_lower_left();
 namespace replay {
 void dedup_reset();  // nvn_dedup.cpp
 bool written_separate();         // nvn_written.cpp (nvn_draw_state.h)
+bool written_gpu_resident();     // nvn_written.cpp: NX_GPU_COMPUTE_BUFFERS=1
 uint64_t written_bind_count();   // nvn_written.cpp: written_bind calls so far (a dispatch bound storage it writes)
 void trace_nan_write_back(const uint8_t* from, const uint8_t* to, uint64_t size);  // nvn_draw_trace.cpp
 }

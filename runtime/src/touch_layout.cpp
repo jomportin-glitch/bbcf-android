@@ -111,6 +111,7 @@ const Layout kLayouts[] = {
     {"p4au", kP4AU, std::size(kP4AU), false, true, 0, 0.15f, 0.76f},
     {"bbcf", kP4AU, std::size(kP4AU), false, true, 0, 0.15f, 0.76f},
     {"bbtag", kBBTAG, std::size(kBBTAG), false, true, 0, 0.15f, 0.76f},
+    {"avatar", kBBTAG, std::size(kBBTAG), false, true, 0, 0.15f, 0.76f},
 };
 
 const Layout* layout() {
@@ -378,10 +379,12 @@ void clamp_replay_playhead_locked(bool wrap) {
 }
 
 std::mutex g_clock_lock;
-bool g_clock_paused = false;
-uint64_t g_clock_pause_start = 0;
-uint64_t g_clock_pause_step_ticks = 0;
-int64_t g_clock_paused_total = 0;
+bool g_clock_init = false;
+uint64_t g_clock_last_raw = 0;
+uint64_t g_clock_virt = 0;
+uint64_t g_clock_frac = 0;
+uint64_t g_clock_present_raw = 0;
+uint64_t g_clock_present_virt = 0;
 
 std::atomic<int> g_stretch_mode{0};
 std::atomic<bool> g_show_fps{false};
@@ -422,6 +425,8 @@ std::shared_ptr<const TouchSnapshot> build_snapshot() {
     const Layout* l = layout();
     const bool fighting = l && l->fighting;
     const bool is_bbtag = std::strcmp(game::kInfo.id, "bbtag") == 0;
+    const bool is_avatar = std::strcmp(game::kInfo.id, "avatar") == 0;
+    const bool has_replay_studio = is_bbtag || is_avatar;
     const bool bbtag_labels = is_bbtag && env_int("NX_TOUCH_LABELS", 0) == 0;
 
     // Stick defaults and overrides.
@@ -461,10 +466,10 @@ std::shared_ptr<const TouchSnapshot> build_snapshot() {
         int v = std::atoi(e_rew);
         c.rewind_frames = (v <= 0) ? 0 : (v == 1 ? 300 : std::clamp(v, 30, 1200));
     } else {
-        c.rewind_frames = is_bbtag ? 600 : (c.frame_ctrl ? 300 : 0);
+        c.rewind_frames = has_replay_studio ? 600 : (c.frame_ctrl ? 300 : 0);
     }
     c.rewind_quality = std::clamp(env_int("NX_REWIND_QUALITY", 3), 0, 3);
-    c.replay_pause_prompt = env_int("NX_REPLAY_PAUSE_PROMPT", is_bbtag ? 1 : 0) != 0;
+    c.replay_pause_prompt = is_avatar ? false : (env_int("NX_REPLAY_PAUSE_PROMPT", has_replay_studio ? 1 : 0) != 0);
 
     const float scale = float(std::clamp(env_int("NX_TOUCH_SIZE", 100), 50, 160)) / 100.0f;
     if (l) {
@@ -549,7 +554,7 @@ std::shared_ptr<const TouchSnapshot> build_snapshot() {
         }
 
         // Optional on-screen Instant Replay launch button (RP): visible if explicitly enabled in NX_TOUCH_LAYOUT.
-        if (is_bbtag && c.rewind_frames > 0) {
+        if (has_replay_studio && c.rewind_frames > 0) {
             float rpx = 0.500f, rpy = 0.070f, rpr = 0.042f;
             bool rpvis = false;
             layout_entry("REPLAY", rpx, rpy, rpr, rpvis);
@@ -1471,7 +1476,7 @@ uint32_t consume_frame_step() {
     while (cur > 0) {
         if (g_step_frames.compare_exchange_weak(cur, cur - 1, std::memory_order_acq_rel)) {
             std::lock_guard lk(g_clock_lock);
-            if (g_clock_paused) g_clock_pause_step_ticks += 320'000ull;  // +16.67 ms (1 Switch frame)
+            if (g_clock_init && frame_paused()) g_clock_virt += 320'000ull;  // +16.67 ms (1 Switch frame)
             return 1;
         }
     }
@@ -1504,30 +1509,62 @@ uint32_t consume_audio_out_frames(uint32_t max_frames) {
     return 0;
 }
 
+std::atomic<int> g_smooth_clock{-1};  // -1: unlatched until first present (after game::after_init)
+
+bool smooth_clock_enabled() {
+    return g_smooth_clock.load(std::memory_order_acquire) == 1;
+}
+
 uint64_t adjust_guest_ticks(uint64_t raw_ticks, int64_t* effective_pause_out) {
     const bool paused = frame_paused();
+    const int pct = std::clamp(game_speed_pct(), 5, 100);
+    const bool smooth = smooth_clock_enabled();
     std::lock_guard lk(g_clock_lock);
-    if (paused) {
-        if (!g_clock_paused) {
-            g_clock_paused = true;
-            g_clock_pause_start = raw_ticks;
-            g_clock_pause_step_ticks = 0;
+    if (!g_clock_init) {
+        g_clock_init = true;
+        g_clock_last_raw = raw_ticks;
+        g_clock_virt = raw_ticks;
+        g_clock_frac = 0;
+    } else if (raw_ticks > g_clock_last_raw) {
+        const uint64_t dt = raw_ticks - g_clock_last_raw;
+        g_clock_last_raw = raw_ticks;
+        if (!paused) {
+            uint64_t next_virt = g_clock_virt;
+            if (pct >= 100) {
+                next_virt += dt;
+            } else {
+                const uint64_t num = dt * uint64_t(pct) + g_clock_frac;
+                next_virt += num / 100ull;
+                g_clock_frac = num % 100ull;
+            }
+            // Smooth frame-locked virtual clock (NX_SMOOTH_CLOCK=1): during active presentation (<150 ms since
+            // last present), cap virtual advance per presented frame to ~1 frame (16.75 ms = 321,600 ticks @ 19.2 MHz)
+            // so real-time accumulator engines never run 2 sim ticks in 1 rendered frame (character frame skipping).
+            if (smooth && g_clock_present_raw != 0 && raw_ticks >= g_clock_present_raw &&
+                (raw_ticks - g_clock_present_raw) < 2'880'000ull) {
+                constexpr uint64_t kMaxFrameTicks = 321'600ull;
+                const uint64_t cap = g_clock_present_virt + kMaxFrameTicks;
+                if (next_virt > cap) next_virt = cap;
+            }
+            g_clock_virt = next_virt;
         }
-        uint64_t stepped = g_clock_pause_start + g_clock_pause_step_ticks;
-        int64_t eff_pause = g_clock_paused_total + int64_t(raw_ticks - stepped);
-        if (effective_pause_out) *effective_pause_out = eff_pause;
-        int64_t adj = int64_t(raw_ticks) - eff_pause;
-        return adj > 0 ? uint64_t(adj) : 0;
     }
-    if (g_clock_paused) {
-        uint64_t stepped = g_clock_pause_start + g_clock_pause_step_ticks;
-        g_clock_paused_total += int64_t(raw_ticks - stepped);
-        g_clock_paused = false;
-        g_clock_pause_step_ticks = 0;
+    if (effective_pause_out) *effective_pause_out = int64_t(raw_ticks) - int64_t(g_clock_virt);
+    return g_clock_virt;
+}
+
+void on_frame_presented_clock(uint64_t raw_ticks) {
+    if (g_smooth_clock.load(std::memory_order_acquire) < 0) {
+        const char* e = std::getenv("NX_SMOOTH_CLOCK");
+        g_smooth_clock.store((e && e[0] == '1') ? 1 : 0, std::memory_order_release);
     }
-    if (effective_pause_out) *effective_pause_out = g_clock_paused_total;
-    int64_t adj = int64_t(raw_ticks) - g_clock_paused_total;
-    return adj > 0 ? uint64_t(adj) : 0;
+    if (!smooth_clock_enabled()) return;
+    adjust_guest_ticks(raw_ticks, nullptr);
+    std::lock_guard lk(g_clock_lock);
+    if (g_clock_init && !frame_paused()) {
+        g_clock_present_raw = raw_ticks;
+        g_clock_present_virt = g_clock_virt;
+    }
 }
 
 uint64_t frame_ctrl_gen() { return g_frame_ctrl_gen.load(std::memory_order_acquire); }

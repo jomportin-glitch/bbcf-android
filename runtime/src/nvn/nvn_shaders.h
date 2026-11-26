@@ -96,13 +96,18 @@ enum class NvnSource : uint8_t {
     SamplerBinding,   // texture whose handle is c[2] byte 0x20 + 8n: nvnCommandBufferBindTexture(stage, n)
     ImageBinding,     // image whose handle is c[2] byte 0x120 + 8n: nvnCommandBufferBindImage(stage, n) (inferred)
     HandleInUniform,  // texture whose handle the game wrote into uniform block `index` (c[bank]), at byte word * 4
+    SeparateBinding,  // Ryujinx packed separate texture + sampler handles (BindSeparateTexture / BindSeparateSampler / UBO)
 };
 
 struct NvnMeaning {
     NvnSource source = NvnSource::Unknown;
-    int index = -1;      // the NVN binding n (uniform block, storage buffer, sampler, image)
+    int index = -1;      // the NVN binding n (uniform block, storage buffer, sampler, image, separate texture)
     int bank = -1;       // constant bank c[bank]: the buffer itself (uniforms) or the bank holding the handle
     int word = -1;       // textures/images: 32-bit word of c[bank] holding the handle
+    int sampler_bank = -1;   // SeparateBinding: c[sampler_bank] holding the sampler handle
+    int sampler_word = -1;   // SeparateBinding: 32-bit word (or raw sampler ID when handle_type == 2)
+    int sampler_index = -1;  // SeparateBinding: NVN separate sampler slot (0..31) when in c[2]
+    uint8_t handle_type = 0; // Ryujinx TextureHandleType (0 combined, 1 SeparateSamplerHandle, 2 SeparateSamplerId, 3 SeparateConst)
     int sb_slot = -1;    // storage buffers: the translator's slot (order found), from the name "<stage>_s<slot>"
     int c0_offset = -1;  // storage buffers: byte offset of the descriptor in c[0]; -1 = not known (see apply_harness)
     bool default_bank = false;  // texture handle bank given by the translator as "the texture bank" (-1), i.e. c[2]
@@ -204,6 +209,10 @@ void support_buffer_set_viewport(SupportBuffer& sb, float width, float height, b
 
 // ---- one stage ---------------------------------------------------------------------------------------------------
 
+struct UboPack {
+    uint16_t off0 = 0, len0 = 0, off1 = 0, len1 = 0;
+};
+
 struct ShaderInfo {
     std::string hash;
     ShaderStage stage = ShaderStage::Unknown;  // from the SPIR-V execution model
@@ -220,6 +229,31 @@ struct ShaderInfo {
     // on use, as before.
     bool masks_known = false;
     uint64_t dynamic_uniforms = 0, written_storage = 0;
+    // Pre-split descriptor bindings by set (built lazily once on replay thread).
+    mutable bool slices_ready = false;
+    mutable bool ubo_max_ready = false;
+    mutable int8_t hw_bilinear = -1;  // -1 unknown, 0 no, 1 yes (cached on ShaderInfo: lock-free per-draw check)
+    mutable uint32_t ubo_min_bytes[64] = {};
+    mutable uint32_t ubo_max_bytes[64] = {};
+    mutable UboPack ubo_pack[64] = {};
+    mutable uint8_t set_mask = 0;
+    mutable bool has_storage_buf = false;
+    mutable std::vector<const DescriptorBinding*> set01_binds, set2_binds, set3_binds;
+    void ensure_slices() const {
+        if (slices_ready) return;
+        for (const DescriptorBinding& b : refl.bindings) {
+            if (b.set < 4) set_mask |= uint8_t(1u << b.set);
+            if (b.set < 2) {
+                set01_binds.push_back(&b);
+                if (b.nvn.source == NvnSource::StorageBuffer) has_storage_buf = true;
+            } else if (b.set == 2) {
+                set2_binds.push_back(&b);
+            } else if (b.set == 3) {
+                set3_binds.push_back(&b);
+            }
+        }
+        slices_ready = true;
+    }
 };
 
 // Builds a ShaderInfo from a code block, its control section and the SPIR-V words (no I/O). `resources` = the

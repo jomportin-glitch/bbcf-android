@@ -10,8 +10,10 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <set>
 
 #include "nvn_pipeline.h"
+#include "nvn_avatar_fast_spv.inc"
 
 namespace nx::nvn {
 
@@ -553,8 +555,520 @@ uint32_t unwritten_inputs(const ShaderInfo* vs, const ShaderInfo* fs) {
     return mask;
 }
 
-std::vector<uint32_t> patched_spirv(const ShaderInfo* s, const uint8_t* kinds, uint32_t unwritten, bool* int_inputs) {
-    std::vector<uint32_t> code = s->spirv, next;  // each pass reads `code` and leaves its result in `next`
+// NX_HW_BILINEAR=1: detect Abare Engine's 4-tap manual software bilinear pattern on RGBA sprite shaders
+// (2 Floors -> fx/fy stored in Function vars, 4 OpImageSampleImplicitLod at (u0,v0),(u1,v0),(u0,v1),(u1,v1))
+// and collapse the 4 NEAREST fetches + 16 bilinear FMAs into 1 hardware LINEAR sample at (u0+fx*(u1-u0), v0+fy*(v1-v0)).
+// Palette-indexed shaders have >=12 Floors and are never touched.
+bool patch_fs_hw_bilinear(const std::vector<uint32_t>& in, std::vector<uint32_t>& out, bool early_alpha_kill = false) {
+    if (in.size() < 5) return false;
+    uint32_t bound = in[3];
+    if (!bound || bound > (1u << 20)) return false;
+    std::vector<Inst> insts;
+    insts.reserve(in.size() / 4);
+    for (size_t i = 5; i < in.size();) {
+        uint32_t len = in[i] >> 16;
+        if (!len || i + len > in.size()) return false;
+        insts.push_back({i, in[i] & 0xffff, len});
+        i += len;
+    }
+    uint32_t f32_id = 0, vec2f_id = 0, bool_id = 0;
+    size_t first_fn_idx = insts.size();
+    bool has_kill_or_write = false;
+    std::vector<uint32_t> load_src(bound, 0), store_dst(bound, 0), neg_src(bound, 0);
+    std::vector<std::pair<uint32_t, uint32_t>> add_src(bound, {0, 0}), vec2_src(bound, {0, 0});
+    uint32_t floor_ids[4] = {};
+    uint32_t floor_cnt = 0;
+    size_t samp_idx[8] = {};
+    uint32_t samp_cnt = 0;
+    uint32_t cur_label = 0, samp0_label = 0;
+    bool in_fn = false;
+    for (size_t idx = 0; idx < insts.size(); idx++) {
+        const Inst& n = insts[idx];
+        const uint32_t* w = &in[n.at];
+        if (n.op == 20 && n.len == 2 && w[1] < bound) bool_id = w[1];
+        else if (n.op == 22 && n.len == 3 && w[2] == 32 && w[1] < bound) f32_id = w[1];
+        else if (n.op == 23 && n.len == 4 && f32_id && w[2] == f32_id && w[3] == 2 && w[1] < bound) vec2f_id = w[1];
+        else if (n.op == 54) {
+            if (first_fn_idx == insts.size()) first_fn_idx = idx;
+            in_fn = true;
+        } else if (n.op == 56) in_fn = false;
+        else if (in_fn) {
+            if (n.op == 248 && n.len >= 2) cur_label = w[1];
+            else if (n.op == 252 || n.op == 4416 || n.op == 99) has_kill_or_write = true;
+            if (n.op == 12 && n.len >= 6 && w[4] == 8) {  // Floor
+                if (floor_cnt < 4) floor_ids[floor_cnt] = w[2];
+                floor_cnt++;
+            } else if (n.op == 87 && n.len >= 5) {  // OpImageSampleImplicitLod
+                if (samp_cnt == 0) samp0_label = cur_label;
+                if (samp_cnt < 8) samp_idx[samp_cnt] = idx;
+                samp_cnt++;
+            } else if (n.op == 61 && n.len >= 4 && w[2] < bound) {  // OpLoad
+                load_src[w[2]] = w[3];
+            } else if (n.op == 62 && n.len >= 3 && w[2] < bound) {  // OpStore
+                store_dst[w[2]] = w[1];
+            } else if (n.op == 127 && n.len >= 4 && w[2] < bound) {  // OpFNegate
+                neg_src[w[2]] = w[3];
+            } else if (n.op == 129 && n.len >= 5 && w[2] < bound) {  // OpFAdd
+                add_src[w[2]] = {w[3], w[4]};
+            } else if (n.op == 80 && n.len == 5 && vec2f_id && w[1] == vec2f_id && w[2] < bound) {  // vec2
+                vec2_src[w[2]] = {w[3], w[4]};
+            }
+        }
+    }
+    if (!f32_id || !vec2f_id || floor_cnt != 2 || samp_cnt != 4) return false;
+
+    // Locate var_fx and var_fy: Floor(p) -> neg = FNegate(floor) -> f = FAdd(p, neg) -> Store(var_f, f).
+    uint32_t var_f[2] = {0, 0};
+    for (int k = 0; k < 2; k++) {
+        uint32_t fl = floor_ids[k];
+        uint32_t neg_id = 0;
+        for (uint32_t id = 0; id < bound; id++)
+            if (neg_src[id] == fl) { neg_id = id; break; }
+        if (!neg_id) return false;
+        for (uint32_t id = 0; id < bound; id++) {
+            if ((add_src[id].first == neg_id || add_src[id].second == neg_id) && store_dst[id]) {
+                var_f[k] = store_dst[id];
+                break;
+            }
+        }
+        if (!var_f[k]) return false;
+    }
+
+    // Verify the 4 samples form the 2x2 grid (u0,v0), (u1,v0), (u0,v1), (u1,v1) on the same image.
+    uint32_t uv_var[4][2] = {};
+    uint32_t s_res[4] = {};
+    uint32_t s_type[4] = {};
+    uint32_t img_var = 0;
+    for (int k = 0; k < 4; k++) {
+        const uint32_t* w = &in[insts[samp_idx[k]].at];
+        s_type[k] = w[1];
+        s_res[k] = w[2];
+        uint32_t iv = w[3] < bound ? load_src[w[3]] : 0;
+        if (k == 0) img_var = iv;
+        else if (!iv || iv != img_var) return false;
+        uint32_t coord = w[4];
+        if (coord >= bound) return false;
+        auto [u_id, v_id] = vec2_src[coord];
+        if (!u_id || !v_id || u_id >= bound || v_id >= bound) return false;
+        uv_var[k][0] = load_src[u_id];
+        uv_var[k][1] = load_src[v_id];
+        if (!uv_var[k][0] || !uv_var[k][1]) return false;
+    }
+    uint32_t var_u0 = uv_var[0][0], var_v0 = uv_var[0][1];
+    uint32_t var_u1 = uv_var[1][0], var_v1 = uv_var[2][1];
+    if (var_u1 == var_u0 || var_v1 == var_v0) return false;
+    if (uv_var[1][1] != var_v0 || uv_var[2][0] != var_u0 || uv_var[3][0] != var_u1 || uv_var[3][1] != var_v1)
+        return false;
+
+    const bool do_kill = early_alpha_kill && !has_kill_or_write && first_fn_idx < insts.size() && samp0_label != 0;
+    bool need_bool = do_kill && !bool_id;
+    uint32_t kill_bool = bool_id ? bool_id : (do_kill ? bound++ : 0);
+    uint32_t kill_eps = do_kill ? bound++ : 0;
+    uint32_t kill_a = do_kill ? bound++ : 0;
+    uint32_t kill_cond = do_kill ? bound++ : 0;
+    uint32_t kill_blk = do_kill ? bound++ : 0;
+    uint32_t cont_blk = do_kill ? bound++ : 0;
+
+    // Emit patched module: compute uv_lin = (u0 + fx*(u1-u0), v0 + fy*(v1-v0)) before sample 0,
+    // use uv_lin in sample 0, optionally early-OpKill transparent pixels (s0.a <= 0.002) for SRC_ALPHA blends,
+    // and turn samples 1..3 into OpCopyObject(s0_res).
+    const uint32_t u0_l = bound++, v0_l = bound++, u1_l = bound++, v1_l = bound++;
+    const uint32_t fx_l = bound++, fy_l = bound++;
+    const uint32_t du = bound++, dv = bound++, dx = bound++, dy = bound++;
+    const uint32_t ul = bound++, vl = bound++, uvl = bound++;
+    out.assign(in.begin(), in.begin() + 5);
+    out.reserve(in.size() + 96);
+    for (size_t idx = 0; idx < insts.size(); idx++) {
+        const Inst& n = insts[idx];
+        const uint32_t* w = &in[n.at];
+        if (do_kill && idx == first_fn_idx) {
+            if (need_bool) out.insert(out.end(), {(2u << 16) | 20u, kill_bool});  // OpTypeBool
+            const float eps = 0.002f;
+            uint32_t eps_bits = 0;
+            std::memcpy(&eps_bits, &eps, 4);
+            out.insert(out.end(), {(4u << 16) | 43u, f32_id, kill_eps, eps_bits});  // OpConstant 0.002f
+        }
+        if (idx == samp_idx[0]) {
+            out.insert(out.end(), {
+                (4u << 16) | 61u, f32_id, u0_l, var_u0,
+                (4u << 16) | 61u, f32_id, v0_l, var_v0,
+                (4u << 16) | 61u, f32_id, u1_l, var_u1,
+                (4u << 16) | 61u, f32_id, v1_l, var_v1,
+                (4u << 16) | 61u, f32_id, fx_l, var_f[0],
+                (4u << 16) | 61u, f32_id, fy_l, var_f[1],
+                (5u << 16) | 131u, f32_id, du, u1_l, u0_l,      // OpFSub
+                (5u << 16) | 131u, f32_id, dv, v1_l, v0_l,
+                (5u << 16) | 133u, f32_id, dx, fx_l, du,        // OpFMul
+                (5u << 16) | 133u, f32_id, dy, fy_l, dv,
+                (5u << 16) | 129u, f32_id, ul, u0_l, dx,        // OpFAdd
+                (5u << 16) | 129u, f32_id, vl, v0_l, dy,
+                (5u << 16) | 80u, vec2f_id, uvl, ul, vl,        // OpCompositeConstruct
+            });
+            std::vector<uint32_t> s0(w, w + n.len);
+            s0[4] = uvl;
+            out.insert(out.end(), s0.begin(), s0.end());
+            if (do_kill) {
+                out.insert(out.end(), {
+                    (5u << 16) | 81u, f32_id, kill_a, s_res[0], 3u,                   // OpCompositeExtract .a
+                    (5u << 16) | 188u, kill_bool, kill_cond, kill_a, kill_eps,        // OpFOrdLessThanEqual
+                    (3u << 16) | 247u, cont_blk, 0u,                                  // OpSelectionMerge
+                    (4u << 16) | 250u, kill_cond, kill_blk, cont_blk,                 // OpBranchConditional
+                    (2u << 16) | 248u, kill_blk,                                      // OpLabel kill_blk
+                    (1u << 16) | 252u,                                                // OpKill
+                    (2u << 16) | 248u, cont_blk,                                      // OpLabel cont_blk
+                });
+            }
+        } else if (idx == samp_idx[1] || idx == samp_idx[2] || idx == samp_idx[3]) {
+            out.insert(out.end(), {(4u << 16) | 83u, w[1], w[2], s_res[0]});  // OpCopyObject
+        } else if (do_kill && n.op == 245) {  // OpPhi: update split block predecessor label
+            std::vector<uint32_t> phi(w, w + n.len);
+            for (uint32_t k = 4; k < n.len; k += 2)
+                if (phi[k] == samp0_label) phi[k] = cont_blk;
+            out.insert(out.end(), phi.begin(), phi.end());
+        } else {
+            out.insert(out.end(), w, w + n.len);
+        }
+    }
+    out[3] = bound;
+    return true;
+}
+
+bool fs_uses_hw_bilinear(const ShaderInfo* s) {
+    if (!s || s->stage != ShaderStage::Fragment) return false;
+    if (s->hw_bilinear >= 0) return s->hw_bilinear != 0;
+    static const bool clean_on = [] {
+        const char* e = std::getenv("NX_CLEAN_SHADERS");
+        return e && e[0] == '1';
+    }();
+    if (clean_on) {
+        for (const auto& e : kFastSpvTable)
+            if (s->hash == e.hash) {
+                s->hw_bilinear = e.hw_linear ? 1 : 0;
+                return e.hw_linear;
+            }
+    }
+    static const bool on = [] {
+        const char* e = std::getenv("NX_HW_BILINEAR");
+        return e && e[0] == '1';
+    }();
+    if (!on) {
+        s->hw_bilinear = 0;
+        return false;
+    }
+    std::vector<uint32_t> dummy;
+    bool hit = patch_fs_hw_bilinear(s->spirv, dummy);
+    s->hw_bilinear = hit ? 1 : 0;
+    return hit;
+}
+
+// NX_FS_RELAXED_PRECISION=1: decorate fragment shader color/blend/gradient float arithmetic with RelaxedPrecision
+// so Adreno 610 executes it in FP16 (2x ALU throughput, 2x register capacity / wave occupancy), while preserving full
+// FP32 for texture-coordinate slices, Floor/Fract/Ceil, FragCoord, bitcasts, and float/int conversions.
+// Skips palette-indexed / LUT shaders (>2 Floors or bit-shift/bit-and ops) to prevent 8-bit palette banding.
+bool patch_fs_relaxed_precision(const std::vector<uint32_t>& in, std::vector<uint32_t>& out, uint32_t* count_out = nullptr) {
+    if (in.size() < 5) return false;
+    const uint32_t bound = in[3];
+    if (!bound || bound > (1u << 20)) return false;
+    std::vector<Inst> insts;
+    insts.reserve(in.size() / 4);
+    uint32_t floor_cnt = 0;
+    for (size_t i = 5; i < in.size();) {
+        uint32_t len = in[i] >> 16;
+        uint32_t op = in[i] & 0xffff;
+        if (!len || i + len > in.size()) return false;
+        if (op == 194 || op == 199) return false;  // ShiftRightLogical / BitwiseAnd: palette/packed shader, keep FP32
+        if (op == 12 && len >= 5 && in[i + 4] == 8 && ++floor_cnt > 2) return false;  // >2 Floors: palette LUT shader
+        insts.push_back({i, op, len});
+        i += len;
+    }
+    auto is_header = [](uint32_t op) {
+        switch (op) {
+            case 17: case 10: case 11: case 14: case 15: case 16: case 330:
+            case 3: case 4: case 5: case 6: case 7: case 8:
+            case 71: case 72: case 73: case 74: case 75: return true;
+            default: return false;
+        }
+    };
+    size_t first_type = in.size();
+    uint32_t f32_id = 0;
+    std::vector<uint8_t> is_f32_type(bound, 0), ptr_fn_f32(bound, 0), has_relaxed(bound, 0), keep_fp32(bound, 0);
+    std::vector<uint32_t> ptr_base(bound, 0), def_idx(bound, UINT32_MAX);
+    std::vector<std::vector<uint32_t>> var_stores(bound);
+    bool in_fn = false;
+    for (size_t idx = 0; idx < insts.size(); idx++) {
+        const Inst& n = insts[idx];
+        const uint32_t* w = &in[n.at];
+        if (first_type == in.size() && !is_header(n.op)) first_type = n.at;
+        if (n.op == 71 && n.len >= 3 && w[1] < bound) {  // OpDecorate
+            if (w[2] == 0) has_relaxed[w[1]] = 1;        // RelaxedPrecision
+            if (n.len >= 4 && w[2] == 11 && w[3] == 15) keep_fp32[w[1]] = 1;  // BuiltIn FragCoord
+        } else if (n.op == 22 && n.len == 3 && w[2] == 32 && w[1] < bound) {  // OpTypeFloat 32
+            f32_id = w[1];
+            is_f32_type[w[1]] = 1;
+        } else if (n.op == 23 && n.len == 4 && f32_id && w[2] == f32_id && w[1] < bound) {  // OpTypeVector f32
+            is_f32_type[w[1]] = 1;
+        } else if (n.op == 32 && n.len == 4 && w[1] < bound && w[3] < bound) {  // OpTypePointer
+            if (w[2] == 7 && is_f32_type[w[3]]) ptr_fn_f32[w[1]] = 1;  // Function storage class
+        } else if (n.op == 54) {
+            in_fn = true;
+        } else if (n.op == 56) {
+            in_fn = false;
+        } else if (n.op == 59 && n.len >= 4 && w[2] < bound) {  // OpVariable
+            ptr_base[w[2]] = w[2];
+            if (in_fn) def_idx[w[2]] = uint32_t(idx);
+        } else if (in_fn) {
+            if ((n.op == 65 || n.op == 66) && n.len >= 4 && w[2] < bound && w[3] < bound) {  // AccessChain
+                ptr_base[w[2]] = ptr_base[w[3]] ? ptr_base[w[3]] : w[3];
+                def_idx[w[2]] = uint32_t(idx);
+            } else if (n.op == 62 && n.len >= 3 && w[1] < bound && w[2] < bound) {  // OpStore
+                uint32_t base = ptr_base[w[1]] ? ptr_base[w[1]] : w[1];
+                if (base < bound) var_stores[base].push_back(w[2]);
+            } else if (n.len >= 3 && w[2] < bound && n.op != 248 && n.op != 249 && n.op != 250 && n.op != 251 &&
+                       n.op != 252 && n.op != 253 && n.op != 246 && n.op != 247) {
+                def_idx[w[2]] = uint32_t(idx);
+            }
+        }
+    }
+    if (!f32_id || first_type == in.size()) return false;
+
+    std::vector<uint32_t> wl;
+    auto mark = [&](uint32_t id) {
+        if (id < bound && !keep_fp32[id]) {
+            keep_fp32[id] = 1;
+            wl.push_back(id);
+        }
+    };
+    for (uint32_t id = 0; id < bound; id++)
+        if (keep_fp32[id]) wl.push_back(id);
+
+    in_fn = false;
+    for (const Inst& n : insts) {
+        const uint32_t* w = &in[n.at];
+        if (n.op == 54) { in_fn = true; continue; }
+        if (n.op == 56) { in_fn = false; continue; }
+        if (!in_fn) continue;
+        if ((n.op >= 87 && n.op <= 91) || n.op == 95 || n.op == 96) {
+            if (n.len >= 5) mark(w[4]);  // texture coordinate
+            for (uint32_t k = 6; k < n.len; k++) mark(w[k]);  // lod/bias/grad/offset operands
+        } else if (n.op == 124 || n.op == 109 || n.op == 110 || n.op == 111 || n.op == 112) {
+            if (n.len >= 4) { mark(w[2]); mark(w[3]); }  // bitcasts & int<->float conversions
+        } else if (n.op == 12 && n.len >= 5) {
+            uint32_t ext = w[4];
+            if (ext == 1 || ext == 2 || ext == 3 || ext == 8 || ext == 9 || ext == 10) {  // Round/Trunc/Floor/Ceil/Fract
+                mark(w[2]);
+                for (uint32_t k = 5; k < n.len; k++) mark(w[k]);
+            }
+        }
+    }
+    while (!wl.empty()) {
+        uint32_t id = wl.back();
+        wl.pop_back();
+        for (uint32_t v : var_stores[id]) mark(v);
+        if (def_idx[id] == UINT32_MAX) continue;
+        const Inst& n = insts[def_idx[id]];
+        const uint32_t* w = &in[n.at];
+        if ((n.op >= 87 && n.op <= 91) || n.op == 95 || n.op == 96) continue;  // stop at texture fetches
+        if (n.op == 61 && n.len >= 4) {  // OpLoad
+            mark(w[3]);
+            if (w[3] < bound && ptr_base[w[3]]) mark(ptr_base[w[3]]);
+        } else if (n.op == 65 || n.op == 66) {  // AccessChain
+            if (n.len >= 4) {
+                mark(w[3]);
+                if (w[3] < bound && ptr_base[w[3]]) mark(ptr_base[w[3]]);
+            }
+        } else if (n.op == 12 && n.len >= 5) {  // ExtInst
+            for (uint32_t k = 5; k < n.len; k++) mark(w[k]);
+        } else if (n.op == 245) {  // OpPhi: (val, block) pairs
+            for (uint32_t k = 3; k + 1 < n.len; k += 2) mark(w[k]);
+        } else if (n.op == 79 && n.len >= 5) {  // VectorShuffle
+            mark(w[3]); mark(w[4]);
+        } else if (n.op == 81 && n.len >= 4) {  // CompositeExtract
+            mark(w[3]);
+        } else if (n.op == 82 && n.len >= 5) {  // CompositeInsert
+            mark(w[3]); mark(w[4]);
+        } else if (n.op != 59) {
+            for (uint32_t k = 3; k < n.len; k++) mark(w[k]);
+        }
+    }
+
+    auto relaxable_ext = [](uint32_t ext) {
+        switch (ext) {
+            case 4: case 6: case 13: case 14: case 26: case 27: case 28: case 29: case 30:
+            case 31: case 32: case 37: case 40: case 43: case 46: case 48: case 49: case 50:
+            case 66: case 67: case 68: case 69: case 79: case 80: case 81: return true;
+            default: return false;
+        }
+    };
+    auto relaxable_op = [&](const Inst& n, const uint32_t* w) -> bool {
+        if (n.op == 59 && n.len >= 4 && w[3] == 7 && w[1] < bound && ptr_fn_f32[w[1]]) return true;
+        if (n.len < 3 || w[1] >= bound || !is_f32_type[w[1]]) return false;
+        switch (n.op) {
+            case 61: case 79: case 80: case 81: case 82:
+            case 87: case 88: case 89: case 90: case 91:
+            case 127: case 129: case 131: case 133: case 136: case 139: case 141: case 142: case 148:
+            case 169: case 245:
+                return true;
+            case 12: return n.len >= 5 && relaxable_ext(w[4]);
+            default: return false;
+        }
+    };
+
+    std::vector<uint32_t> decs;
+    uint32_t added = 0;
+    in_fn = false;
+    for (const Inst& n : insts) {
+        const uint32_t* w = &in[n.at];
+        if (n.op == 54) { in_fn = true; continue; }
+        if (n.op == 56) { in_fn = false; continue; }
+        if (!in_fn || n.len < 3) continue;
+        uint32_t id = w[2];
+        if (id >= bound || keep_fp32[id] || has_relaxed[id]) continue;
+        if (!relaxable_op(n, w)) continue;
+        has_relaxed[id] = 1;
+        decs.push_back((3u << 16) | 71u);  // OpDecorate <id> RelaxedPrecision
+        decs.push_back(id);
+        decs.push_back(0u);
+        added++;
+    }
+    if (!added) return false;
+    out.clear();
+    out.reserve(in.size() + decs.size());
+    out.insert(out.end(), in.begin(), in.begin() + first_type);
+    out.insert(out.end(), decs.begin(), decs.end());
+    out.insert(out.end(), in.begin() + first_type, in.end());
+    if (count_out) *count_out = added;
+    return true;
+}
+
+// NX_ZERO_ALPHA_DISCARD=1: for single-target alpha-blended passes without depth/stencil writes, emit OpKill before
+// OpReturn when the output fragment is a mathematical blend no-op (mode 1: SRC_ALPHA/1-SRC_ALPHA and out.a <= 0.002;
+// mode 2: ONE/1-SRC_ALPHA and dot(out,out) <= 4e-6). Avoids ROP blend read-modify-write on 70-85% empty parallax/VFX px.
+bool patch_fs_zero_discard(const std::vector<uint32_t>& in, uint8_t mode, std::vector<uint32_t>& out) {
+    if (in.size() < 5 || (mode != 1 && mode != 2)) return false;
+    uint32_t bound = in[3];
+    if (!bound || bound > (1u << 20)) return false;
+    std::vector<Inst> insts;
+    insts.reserve(in.size() / 4);
+    for (size_t i = 5; i < in.size();) {
+        uint32_t len = in[i] >> 16;
+        if (!len || i + len > in.size()) return false;
+        insts.push_back({i, in[i] & 0xffff, len});
+        i += len;
+    }
+    uint32_t f32_id = 0, v4f_id = 0, bool_id = 0, ptr_out_v4f = 0;
+    uint32_t out_var = 0, out_count = 0, ret_count = 0;
+    size_t first_fn_idx = insts.size();
+    std::map<uint32_t, uint32_t> loc;
+    bool in_fn = false;
+    for (size_t idx = 0; idx < insts.size(); idx++) {
+        const Inst& n = insts[idx];
+        const uint32_t* w = &in[n.at];
+        if (n.op == 71 && n.len >= 4 && w[2] == 30) loc[w[1]] = w[3];
+        else if (n.op == 20 && n.len == 2) bool_id = w[1];
+        else if (n.op == 22 && n.len == 3 && w[2] == 32) f32_id = w[1];
+        else if (n.op == 23 && n.len == 4 && f32_id && w[2] == f32_id && w[3] == 4) v4f_id = w[1];
+        else if (n.op == 32 && n.len == 4 && w[2] == 3 && v4f_id && w[3] == v4f_id) ptr_out_v4f = w[1];
+        else if (n.op == 59 && n.len >= 4 && w[3] == 3 && !in_fn) {
+            out_count++;
+            if (w[1] == ptr_out_v4f && loc.count(w[2]) && loc[w[2]] == 0) out_var = w[2];
+        } else if (n.op == 54) {
+            if (first_fn_idx == insts.size()) first_fn_idx = idx;
+            in_fn = true;
+        } else if (n.op == 56) in_fn = false;
+        else if (in_fn) {
+            if (n.op == 252 || n.op == 4416 || n.op == 99) return false;  // already kills or writes image
+            if (n.op == 253) ret_count++;
+        }
+    }
+    if (!f32_id || !v4f_id || !out_var || out_count != 1 || !ret_count || first_fn_idx == insts.size()) return false;
+
+    const bool need_bool = (bool_id == 0);
+    if (need_bool) bool_id = bound++;
+    const uint32_t eps_id = bound++;
+    const float eps = (mode == 1) ? 0.002f : 4.0e-6f;
+    uint32_t eps_bits = 0;
+    std::memcpy(&eps_bits, &eps, 4);
+
+    out.assign(in.begin(), in.begin() + 5);
+    out.reserve(in.size() + ret_count * 24 + 16);
+    in_fn = false;
+    for (size_t idx = 0; idx < insts.size(); idx++) {
+        const Inst& n = insts[idx];
+        const uint32_t* w = &in[n.at];
+        if (idx == first_fn_idx) {
+            if (need_bool) out.insert(out.end(), {(2u << 16) | 20u, bool_id});
+            out.insert(out.end(), {(4u << 16) | 43u, f32_id, eps_id, eps_bits});
+        }
+        if (n.op == 54) in_fn = true;
+        else if (n.op == 56) in_fn = false;
+        if (in_fn && n.op == 253) {
+            const uint32_t val = bound++, metric = bound++, cond = bound++, kill_blk = bound++, cont_blk = bound++;
+            out.insert(out.end(), {(4u << 16) | 61u, v4f_id, val, out_var});  // OpLoad outColor
+            if (mode == 1)
+                out.insert(out.end(), {(5u << 16) | 81u, f32_id, metric, val, 3u});  // OpCompositeExtract .a
+            else
+                out.insert(out.end(), {(5u << 16) | 148u, f32_id, metric, val, val});  // OpDot(out, out)
+            out.insert(out.end(), {
+                (5u << 16) | 188u, bool_id, cond, metric, eps_id,    // OpFOrdLessThanEqual
+                (3u << 16) | 247u, cont_blk, 0u,                     // OpSelectionMerge
+                (4u << 16) | 250u, cond, kill_blk, cont_blk,         // OpBranchConditional
+                (2u << 16) | 248u, kill_blk,                         // OpLabel kill_blk
+                (1u << 16) | 252u,                                   // OpKill
+                (2u << 16) | 248u, cont_blk,                         // OpLabel cont_blk
+            });
+        }
+        out.insert(out.end(), w, w + n.len);
+    }
+    out[3] = bound;
+    return true;
+}
+
+std::vector<uint32_t> patched_spirv(const ShaderInfo* s, const uint8_t* kinds, uint32_t unwritten, bool* int_inputs,
+                                    uint8_t fs_discard) {
+    static const bool clean_shaders = [] {
+        const char* e = std::getenv("NX_CLEAN_SHADERS");
+        return e && e[0] == '1';
+    }();
+    static const bool fast_early_discard = [] {
+        const char* e = std::getenv("NX_FAST_EARLY_DISCARD");
+        return e && e[0] == '1';
+    }();
+    std::vector<uint32_t> code;
+    bool using_glsl_fast = false;
+    if (clean_shaders && s &&
+        (s->stage == ShaderStage::Fragment || (s->stage == ShaderStage::Vertex && !kinds))) {
+        for (const auto& e : kFastSpvTable) {
+            if (s->hash == e.hash) {
+                const uint32_t* w = e.words;
+                size_t cnt = e.count;
+                uint8_t used_d = 0;
+                if (fast_early_discard && fs_discard == 1 && e.words_d1 && e.count_d1) {
+                    w = e.words_d1;
+                    cnt = e.count_d1;
+                    used_d = 1;
+                } else if (fast_early_discard && fs_discard == 2 && e.words_d2 && e.count_d2) {
+                    w = e.words_d2;
+                    cnt = e.count_d2;
+                    used_d = 2;
+                }
+                code.assign(w, w + cnt);
+                using_glsl_fast = e.is_glsl;
+                if (e.hw_linear) s->hw_bilinear = 1;
+                static std::set<std::pair<std::string, uint8_t>> logged_clean;
+                if (logged_clean.insert({s->hash, used_d}).second)
+                    log("nvn/vk: shader %s: using %s fast path (%zu words%s%s)", s->hash.c_str(),
+                        e.is_glsl ? "clean pure-SSA FP16" : "SSA-optimized", cnt, e.hw_linear ? ", HW linear" : "",
+                        used_d == 1 ? ", early-discard-a" : (used_d == 2 ? ", early-discard-rgba" : ""));
+                if (using_glsl_fast) {
+                    if (int_inputs) *int_inputs = false;
+                    return code;
+                }
+                break;
+            }
+        }
+    }
+    if (code.empty()) code = s->spirv;
+    std::vector<uint32_t> next;  // each pass reads `code` and leaves its result in `next`
     if (strip_interlock(code, next)) code.swap(next);
     bool is_int = kinds && patch_int_inputs(code, kinds, next);
     if (is_int) code.swap(next);
@@ -590,6 +1104,45 @@ std::vector<uint32_t> patched_spirv(const ShaderInfo* s, const uint8_t* kinds, u
         return e && std::atoi(e) != 0;
     }();
     if (fc && s->stage != ShaderStage::Compute && preserve_inf_nan(code, next)) code.swap(next);
+    static const bool hw_bilin = [] {
+        const char* e = std::getenv("NX_HW_BILINEAR");
+        return e && e[0] == '1';
+    }();
+    static const bool zero_discard = [] {
+        const char* e = std::getenv("NX_ZERO_ALPHA_DISCARD");
+        return e && e[0] == '1';
+    }();
+    if (hw_bilin && s->stage == ShaderStage::Fragment) {
+        const bool early_kill = zero_discard && fs_discard == 1;
+        if (patch_fs_hw_bilinear(code, next, early_kill)) {
+            code.swap(next);
+            s->hw_bilinear = 1;
+            static int logged = 0;
+            if (logged++ < 20)
+                log("nvn/vk: shader %s: collapsed 4-tap manual bilinear to 1-tap HW linear%s", s->hash.c_str(),
+                    early_kill ? " + early alpha-kill" : "");
+        }
+    }
+    static const bool fs_relaxed = [] {
+        const char* e = std::getenv("NX_FS_RELAXED_PRECISION");
+        return e && e[0] == '1';
+    }();
+    if (fs_relaxed && s->stage == ShaderStage::Fragment) {
+        uint32_t n = 0;
+        if (patch_fs_relaxed_precision(code, next, &n)) {
+            code.swap(next);
+            static int logged = 0;
+            if (logged++ < 12) log("nvn/vk: shader %s: RelaxedPrecision on %u fragment ops", s->hash.c_str(), n);
+        }
+    }
+    if (zero_discard && s->stage == ShaderStage::Fragment && fs_discard) {
+        if (patch_fs_zero_discard(code, fs_discard, next)) {
+            code.swap(next);
+            static int logged = 0;
+            if (logged++ < 12)
+                log("nvn/vk: shader %s: zero-contribution OpKill (mode %u)", s->hash.c_str(), unsigned(fs_discard));
+        }
+    }
     return code;
 }
 
@@ -604,6 +1157,108 @@ uint64_t dynamic_uniform_bindings(const ShaderInfo* s) {
     uint64_t mask = 0;
     clamp_uniform_indices(s->spirv, unused, &mask);
     return cache[s] = mask;
+}
+
+static void ensure_uniform_bounds(const ShaderInfo* s) {
+    if (!s || s->ubo_max_ready) return;
+    for (uint32_t k = 0; k < 64; k++) {
+        s->ubo_min_bytes[k] = 0u;
+        s->ubo_max_bytes[k] = 0x10000u;
+        s->ubo_pack[k] = {};
+    }
+    static const bool clean_shaders = [] {
+        const char* e = std::getenv("NX_CLEAN_SHADERS");
+        return e && e[0] == '1';
+    }();
+    const uint32_t* words = s->spirv.data();
+    size_t count = s->spirv.size();
+    bool is_clean_glsl = false;
+    uint32_t shift_b4 = 0, shift_b22 = 0;
+    UboPack pack_b4{}, pack_b22{};
+    if (clean_shaders) {
+        for (const auto& e : kFastSpvTable) {
+            if (s->hash == e.hash && e.is_glsl && e.words && e.count >= 5) {
+                words = e.words;
+                count = e.count;
+                is_clean_glsl = true;
+                shift_b4 = e.ubo_shift_b4;
+                shift_b22 = e.ubo_shift_b22;
+                pack_b4 = {e.pack_b4[0], e.pack_b4[1], e.pack_b4[2], e.pack_b4[3]};
+                pack_b22 = {e.pack_b22[0], e.pack_b22[1], e.pack_b22[2], e.pack_b22[3]};
+                break;
+            }
+        }
+    }
+    if (count >= 5) {
+        std::map<uint32_t, uint32_t> bind_of, set_of, const_int;
+        std::map<uint32_t, bool> int32_type, uniform_var;
+        uint32_t max_idx[64] = {};
+        bool touched[64] = {};
+        bool dynamic[64] = {};
+        for (size_t i = 5; i < count;) {
+            uint32_t len = words[i] >> 16, op = words[i] & 0xffff;
+            if (!len || i + len > count) break;
+            const uint32_t* w = &words[i];
+            if (op == 71 && len >= 4 && w[2] == 33) bind_of[w[1]] = w[3];
+            else if (op == 71 && len >= 4 && w[2] == 34) set_of[w[1]] = w[3];
+            else if (op == 21 && len == 4 && w[2] == 32) int32_type[w[1]] = true;
+            else if (op == 43 && len == 4 && int32_type.count(w[1])) const_int[w[2]] = w[3];
+            else if (op == 59 && len >= 4 && w[3] == 2) uniform_var[w[2]] = true;
+            else if ((op == 65 || op == 66) && len >= 5 && uniform_var.count(w[3])) {
+                if (set_of[w[3]] == 0 && bind_of.count(w[3]) && bind_of[w[3]] < 64) {
+                    uint32_t b = bind_of[w[3]];
+                    touched[b] = true;
+                    auto m0 = const_int.find(w[4]);
+                    if (len < 6 || m0 == const_int.end() || m0->second != 0) {
+                        dynamic[b] = true;
+                    } else if (auto ci = const_int.find(w[5]); ci != const_int.end() && ci->second < 4096) {
+                        if (ci->second > max_idx[b]) max_idx[b] = ci->second;
+                    } else if (is_clean_glsl && b == 22) {
+                        // All clean GLSL palette shaders clamp dynamic fp_c3 indices to (195 - shift_vec4) + [0..255].
+                        const uint32_t pal_max = 450u - (shift_b22 >> 4);
+                        if (pal_max > max_idx[b]) max_idx[b] = pal_max;
+                    } else {
+                        dynamic[b] = true;
+                    }
+                }
+            } else if (op == 61 || op == 62 || op == 63 || op == 57 || op == 83 || op == 67) {
+                for (uint32_t k = 1; k < len; k++) {
+                    if (uniform_var.count(w[k]) && set_of[w[k]] == 0 && bind_of.count(w[k]) && bind_of[w[k]] < 64)
+                        dynamic[bind_of[w[k]]] = true;
+                }
+            }
+            i += len;
+        }
+        if (shift_b4) s->ubo_min_bytes[4] = shift_b4;
+        if (shift_b22) s->ubo_min_bytes[22] = shift_b22;
+        if (pack_b4.len0) s->ubo_pack[4] = pack_b4;
+        if (pack_b22.len0) s->ubo_pack[22] = pack_b22;
+        for (uint32_t k = 0; k < 64; k++) {
+            if (touched[k] && !dynamic[k]) {
+                uint32_t bytes = s->ubo_min_bytes[k] + (max_idx[k] + 1u) * 16u;
+                s->ubo_max_bytes[k] = std::min<uint32_t>(0x10000u, std::max<uint32_t>(s->ubo_min_bytes[k] + 256u, bytes));
+            }
+        }
+    }
+    s->ubo_max_ready = true;
+}
+
+uint32_t uniform_min_bytes(const ShaderInfo* s, uint32_t binding) {
+    if (!s || binding >= 64) return 0u;
+    ensure_uniform_bounds(s);
+    return s->ubo_min_bytes[binding];
+}
+
+uint32_t uniform_max_bytes(const ShaderInfo* s, uint32_t binding) {
+    if (!s || binding >= 64) return 0x10000u;
+    ensure_uniform_bounds(s);
+    return s->ubo_max_bytes[binding];
+}
+
+UboPack uniform_pack(const ShaderInfo* s, uint32_t binding) {
+    if (!s || binding >= 64) return {};
+    ensure_uniform_bounds(s);
+    return s->ubo_pack[binding];
 }
 
 // Bindings (set 0..1, binding < 64) of storage buffers the shader writes: OpStore or an atomic through a pointer into
@@ -639,6 +1294,52 @@ uint64_t written_storage_bindings(const ShaderInfo* s) {
         if ((op == 62 || op == 63 || op == 228) && len >= 3) mark(w[1]);  // OpStore, OpCopyMemory, OpAtomicStore
         else if (((op >= 229 && op <= 242) || op == 5614 || op == 5615 || op == 6035) && len >= 4)
             mark(w[3]);  // read-modify-write atomics (float ones too)
+        i += len;
+    }
+    return cache[s] = mask;
+}
+
+// Bindings (set 3, binding < 64) of storage images / storage texel buffers the shader actually writes:
+// OpImageWrite or OpImageTexelPointer (for atomics). Read-only StorageTexelBuffers do not need write-back.
+uint64_t written_image_bindings(const ShaderInfo* s) {
+    static std::mutex lock;
+    static std::map<const ShaderInfo*, uint64_t> cache;
+    std::lock_guard lk(lock);
+    if (auto it = cache.find(s); it != cache.end()) return it->second;
+    const std::vector<uint32_t>& in = s->spirv;
+    std::map<uint32_t, uint32_t> binding, dset, base, loaded_from;
+    for (size_t i = 5; i < in.size();) {
+        uint32_t len = in[i] >> 16, op = in[i] & 0xffff;
+        if (!len || i + len > in.size()) break;
+        const uint32_t* w = &in[i];
+        if (op == 71 && len >= 4 && w[2] == 33) binding[w[1]] = w[3];  // OpDecorate Binding
+        if (op == 71 && len >= 4 && w[2] == 34) dset[w[1]] = w[3];     // OpDecorate DescriptorSet
+        if (op == 59 && len >= 4) base[w[2]] = w[2];                    // OpVariable
+        if ((op == 65 || op == 66) && len >= 4 && base.count(w[3])) base[w[2]] = base[w[3]];  // AccessChain
+        if (op == 61 && len >= 4 && base.count(w[3])) loaded_from[w[2]] = base[w[3]];         // OpLoad
+        i += len;
+    }
+    uint64_t mask = 0;
+    auto mark_var = [&](uint32_t var) {
+        auto ds = dset.find(var);
+        if (ds != dset.end() && ds->second != 3) return;
+        auto b = binding.find(var);
+        if (b == binding.end()) mask = ~0ull;
+        else if (b->second < 64) mask |= 1ull << b->second;
+    };
+    for (size_t i = 5; i < in.size();) {
+        uint32_t len = in[i] >> 16, op = in[i] & 0xffff;
+        if (!len || i + len > in.size()) break;
+        const uint32_t* w = &in[i];
+        if (op == 99 && len >= 4) {  // OpImageWrite: w[1] is loaded image
+            auto it = loaded_from.find(w[1]);
+            if (it == loaded_from.end()) mask = ~0ull;
+            else mark_var(it->second);
+        } else if (op == 67 && len >= 5) {  // OpImageTexelPointer: w[3] is pointer to image variable
+            auto it = base.find(w[3]);
+            if (it == base.end()) mask = ~0ull;
+            else mark_var(it->second);
+        }
         i += len;
     }
     return cache[s] = mask;

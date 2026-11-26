@@ -193,6 +193,137 @@ void uw_span(int32_t& x, int32_t& w, uint32_t extent_w) {
 }
 
 namespace {
+
+float init_res_scale() {
+    if (uw_on()) return 1.0f;
+    if (const char* e = std::getenv("NX_RENDER_SCALE"); e && *e) {
+        float s = float(std::atof(e));
+        if (s >= 0.4f && s < 0.999f) {
+            log("nvn: res_scale: %.4f (NX_RENDER_SCALE)", double(s));
+            return s;
+        }
+    }
+    const char* hh = std::getenv("NX_HANDHELD");
+    if (hh && hh[0] == '0') return 1.0f;  // docked 1080p: no downscale
+    const char* rr = std::getenv("NX_RENDER_RES");
+    if (!rr || !*rr) return 1.0f;
+    float s = 1.0f;
+    if (std::strcmp(rr, "540p") == 0) s = 540.0f / 720.0f;        // 0.75 (960x540)
+    else if (std::strcmp(rr, "480p") == 0) s = 480.0f / 720.0f;   // 0.6667 (854x480)
+    else if (std::strcmp(rr, "360p") == 0) s = 0.5f;              // 0.5 (640x360)
+    else {
+        unsigned rw = 0, rh = 0;
+        if (std::sscanf(rr, "%ux%u", &rw, &rh) == 2 && rh >= 240 && rh < 720)
+            s = float(rh) / 720.0f;
+    }
+    if (s < 0.999f) log("nvn: res_scale: %.4f (%s render-target scaling)", double(s), rr);
+    return s;
+}
+
+bool is_compressed_nvn_fmt(uint32_t nvn_fmt) {
+    VkFormat f = vk_format(nvn_fmt);
+    return f >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && f <= VK_FORMAT_ASTC_12x12_SRGB_BLOCK;
+}
+
+}  // namespace
+
+float res_scale_factor() {
+    static const float s = init_res_scale();
+    return s;
+}
+
+float bloom_scale_factor() {
+    static const float s = [] {
+        if (const char* e = std::getenv("NX_BLOOM_SCALE"); e && *e) {
+            float v = float(std::atof(e));
+            if (v >= 0.2f && v < 0.999f) {
+                log("nvn: bloom_scale: %.3f (offscreen bloom/emissive RTs)", double(v));
+                return v;
+            }
+            if (v >= 0.999f) return 1.0f;
+        }
+        const char* hb = std::getenv("NX_HALF_BLOOM");
+        if (hb && hb[0] == '1') {
+            log("nvn: half_bloom: 0.500 (offscreen bloom/emissive RTs)");
+            return 0.5f;
+        }
+        return 1.0f;
+    }();
+    return s;
+}
+
+bool res_scale_texture(Texture& t) {
+    float s = res_scale_factor();
+    if (s >= 0.999f) {
+        const float bs = bloom_scale_factor();
+        if (bs >= 0.999f || uw_on()) return false;
+        // Scale only offscreen bloom/emissive render targets (never the main display/window target).
+        if (t.target != 1 || t.stride != 0 || !(t.flags & 0x08) || (t.flags & 0x01)) return false;
+        const bool is_emissive_hdr = (t.format == 0x29 && t.width >= 640 && t.height >= 360);
+        const bool is_bloom_mip = (t.format == 0x3f && t.width >= 80 && t.height >= 45);
+        const bool is_bloom_copy = (t.format == 0x25 && t.width == 1280 && t.height == 720);
+        if (!is_emissive_hdr && !is_bloom_mip && !is_bloom_copy) return false;
+        double r = double(t.width) / double(t.height);
+        if (std::fabs(r - k169) / k169 > 0.04) return false;
+        s = bs;
+        uint32_t nw = std::max(8u, uint32_t(std::lround(double(t.width) * double(s))));
+        uint32_t nh = std::max(8u, uint32_t(std::lround(double(t.height) * double(s))));
+        static std::map<std::string, int> seen_b;
+        char key[80];
+        std::snprintf(key, sizeof key, "%ux%u -> %ux%u f%x fmt%x", t.width, t.height, nw, nh, t.flags, t.format);
+        if (seen_b[key]++ == 0) log("nvn: bloom_scale: %s", key);
+        t.width = nw;
+        t.height = nh;
+        t.res_scale = s;
+        return true;
+    }
+    // Scale 16:9 2D render targets & display/UAV textures in [320x180 .. 1920x1080] (must have DISPLAY=1, IMAGE=4,
+    // or COMPRESSIBLE=8; never pitch-linear CPU planes, never block-compressed assets, never 3D/cubemap/shadow maps).
+    if (t.target != 1 || t.stride != 0 || !(t.flags & 0x0D) || t.width < 320 || t.height < 180 ||
+        t.width > 1920 || t.height > 1080)
+        return false;
+    if (is_compressed_nvn_fmt(t.format)) return false;
+    double r = double(t.width) / double(t.height);
+    if (std::fabs(r - k169) / k169 > 0.04) return false;
+    uint32_t nw = std::max(1u, uint32_t(std::lround(double(t.width) * double(s))));
+    uint32_t nh = std::max(1u, uint32_t(std::lround(double(t.height) * double(s))));
+    static std::map<std::string, int> seen;
+    char key[80];
+    std::snprintf(key, sizeof key, "%ux%u -> %ux%u f%x fmt%x", t.width, t.height, nw, nh, t.flags, t.format);
+    if (seen[key]++ == 0) log("nvn: res_scale: %s", key);
+    t.width = nw;
+    t.height = nh;
+    t.res_scale = s;
+    return true;
+}
+
+bool res_scale_crop(int32_t crop[4]) {
+    const float s = res_scale_factor();
+    if (s >= 0.999f || crop[2] <= 0 || crop[3] <= 0) return false;
+    double r = double(crop[2]) / double(crop[3]);
+    if (std::fabs(r - k169) / k169 > 0.04) return false;
+    crop[0] = int32_t(std::lround(double(crop[0]) * double(s)));
+    crop[1] = int32_t(std::lround(double(crop[1]) * double(s)));
+    crop[2] = std::max(1, int32_t(std::lround(double(crop[2]) * double(s))));
+    crop[3] = std::max(1, int32_t(std::lround(double(crop[3]) * double(s))));
+    return true;
+}
+
+float g_res_scale_target = 1.0f;
+
+void res_scale_span(int32_t& x, int32_t& w, float s, uint32_t extent) {
+    int64_t x0 = std::llround(double(x) * double(s));
+    int64_t x1 = std::llround(double(x + w) * double(s));
+    if (x0 < 0) x0 = 0;
+    if (extent != UINT32_MAX) {
+        if (x0 > int64_t(extent)) x0 = int64_t(extent);
+        x1 = std::min<int64_t>(x1, int64_t(extent));
+    }
+    x = int32_t(x0);
+    w = int32_t(std::max<int64_t>(0, x1 - x0));
+}
+
+namespace {
 std::mutex g_ui_lock;
 std::set<const ShaderInfo*> g_ui_vs;
 }  // namespace

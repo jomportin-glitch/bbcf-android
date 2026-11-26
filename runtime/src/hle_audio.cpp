@@ -25,7 +25,7 @@ namespace nx {
 namespace {
 
 constexpr uint64_t kBytesPerSecond = 48000 * 2 * 2;
-constexpr uint32_t kMaxInFlight = 4;  // buffers queued in the device (4 x ~21 ms)
+constexpr uint32_t kMaxInFlight = 8;  // buffers queued in the device (up to 8 x ~21 ms)
 
 // Our AudioOutBuffer layout (only our HLE reads it): {void* data; u64 capacity; u64 size}.
 struct Out {
@@ -53,6 +53,24 @@ void out_stats(uint64_t buf) {
     int peak = 0;
     for (uint64_t k = 0; pcm && k < n; k++) peak = std::max(peak, std::abs(int(pcm[k])));
     if (g_out.buffers == 0) log("audio: first AudioOut buffer, %llu bytes", (unsigned long long)(n * 2));
+    if (std::getenv("NX_DUMP_AUDIO") && pcm && n > 0) {
+        static FILE* wf = nullptr;
+        static uint64_t dumped = 0;
+        static bool started_dump = false;
+        constexpr uint64_t kMaxDump = 48000ull * 4 * 5;  // 5 s of non-silent 48 kHz stereo s16
+        if (!started_dump && peak > 200) started_dump = true;
+        if (started_dump && !wf && dumped == 0) wf = plat::fopen_utf8(plat::data_root() + "/audio_dump.pcm", "wb");
+        if (wf && dumped < kMaxDump) {
+            uint64_t take = std::min<uint64_t>(n * 2, kMaxDump - dumped);
+            std::fwrite(pcm, 1, size_t(take), wf);
+            dumped += take;
+            if (dumped >= kMaxDump) {
+                std::fclose(wf);
+                wf = nullptr;
+                log("audio: dumped %llu bytes to %s/audio_dump.pcm", (unsigned long long)dumped, plat::data_root().c_str());
+            }
+        }
+    }
     g_out.peak = std::max(g_out.peak, peak);
     g_out.silent += peak == 0;
     if (++g_out.buffers % 1000 == 0) {
@@ -137,7 +155,11 @@ void reset_audio_out_locked() {  // g_out.lock held
 }
 
 void OpenDefaultAudioOut(CPU& c) {  // (AudioOut*, os::SystemEvent*, const AudioOutParameter&)
-    uint64_t out = c.x[0], sysev = c.x[1];
+    uint64_t out = c.x[0], sysev = c.x[1], param = c.x[2];
+    if (param) {
+        log("audio: OpenDefaultAudioOut param: sample_rate=%u channels=%u",
+            ld<uint32_t>(param), unsigned(ld<uint16_t>(param + 4)));
+    }
     {
         std::lock_guard lk(g_out.lock);
         reset_audio_out_locked();
@@ -248,6 +270,16 @@ void GetAudioOutBufferDataSize(CPU& c) { c.x[0] = ld<uint64_t>(c.x[0] + 16); }
 void GetAudioOutName(CPU& c) {
     static const char kName[] = "DeviceOut";
     c.x[0] = reinterpret_cast<uint64_t>(kName);
+}
+
+void ListAudioOuts(CPU& c) {  // int (AudioOutInfo* infos, int count): 256-byte name each
+    if (int(c.x[1]) < 1 || !c.x[0]) {
+        c.x[0] = 0;
+        return;
+    }
+    std::memset(reinterpret_cast<void*>(c.x[0]), 0, 256);
+    std::strcpy(reinterpret_cast<char*>(c.x[0]), "DeviceOut");
+    c.x[0] = 1;
 }
 
 void ListAudioIns(CPU& c) { c.x[0] = 0; }
@@ -455,12 +487,21 @@ void render_block_done(void* ctx) {
 void capture_device_sink(uint64_t proc) {  // proc: nn::audio::dsp::CommandListProcessor after Process
     // SDK 5.x has TargetSampleRate at +0x24 and uses the older command header (+4 size, +6 id, +0x10 enabled;
     // DownMix6chTo2ch = 13, DeviceSink = 15, name +0x14, buffers +0x118, inputs +0x120, indices +0x124).
-    // SDK 12/16 has TargetSampleRate at +0x28 (+4 enabled, +5 id, +6 size; DownMix = 17, DeviceSink = 19).
+    // SDK 12/16/18 use the modern command header (+4 enabled, +5 id, +6 size; DownMix = 17, DeviceSink = 19),
+    // though SDK 18 also has TargetSampleRate at +0x24. Detect header layout by probing the next command's magic.
     static const uint32_t rate_off =
         ldr_w0_offset("_ZNK2nn5audio3dsp20CommandListProcessor19GetTargetSampleRateEv", 0x28);
-    const bool old_cmd = rate_off == 0x24;
     uint64_t cmd = ld<uint64_t>(proc) + 0x20;  // the list header, then the commands (+8 is the cursor: at the end)
     uint32_t count = ld<uint32_t>(proc + 0x1c), samples = ld<uint32_t>(proc + 0x20), rate = ld<uint32_t>(proc + rate_off);
+    bool old_cmd = rate_off == 0x24;
+    if (count > 1 && ld<uint32_t>(cmd) == 0xcafebabe) {
+        int16_t step_new = ld<int16_t>(cmd + 6);
+        int16_t step_old = ld<int16_t>(cmd + 4);
+        if (step_new >= 0x10 && ld<uint32_t>(cmd + step_new) == 0xcafebabe)
+            old_cmd = false;
+        else if (step_old >= 0x10 && ld<uint32_t>(cmd + step_old) == 0xcafebabe)
+            old_cmd = true;
+    }
     uint32_t frames = rate == 48000 ? samples : kFrame;  // other rates: the upsampler's 48 kHz buffers
     bool downmixed = false;
     for (uint32_t i = 0; i < count && ld<uint32_t>(cmd) == 0xcafebabe; i++) {
@@ -813,6 +854,7 @@ NX_HLE("_ZN2nn5audio23GetAudioOutChannelCountEPKNS0_8AudioOutE", GetAudioOutChan
 NX_HLE("_ZN2nn5audio23GetAudioOutSampleFormatEPKNS0_8AudioOutE", GetAudioOutSampleFormat);
 NX_HLE("_ZN2nn5audio25GetAudioOutBufferDataSizeEPKNS0_14AudioOutBufferE", GetAudioOutBufferDataSize);
 NX_HLE("_ZN2nn5audio15GetAudioOutNameEPKNS0_8AudioOutE", GetAudioOutName);
+NX_HLE("_ZN2nn5audio13ListAudioOutsEPNS0_12AudioOutInfoEi", ListAudioOuts);
 NX_HLE("_ZN2nn5audio12ListAudioInsEPNS0_11AudioInInfoEi", ListAudioIns);
 NX_HLE("_ZN2nn5audio11OpenAudioInEPNS0_7AudioInEPKcRKNS0_16AudioInParameterE", audio_in_fail);
 NX_HLE("_ZN2nn5audio26InitializeAudioInParameterEPNS0_16AudioInParameterE", zero);

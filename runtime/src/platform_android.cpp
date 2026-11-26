@@ -351,6 +351,7 @@ void window_size(uint32_t& w, uint32_t& h) {
     auto parse_target_h = [](const std::string& s) -> uint32_t {
         if (s == "360p" || s == "360") return 360;
         if (s == "480p" || s == "480") return 480;
+        if (s == "540p" || s == "540") return 540;
         if (s == "720p" || s == "720") return 720;
         if (s == "1080p" || s == "1080") return 1080;
         unsigned cw = 0, ch = 0;
@@ -754,149 +755,156 @@ extern "C" JNIEXPORT jlong JNICALL Java_io_github_belmantegu_wonderrecomp_GameAc
     return jlong(nx::g_frame.load());
 }
 
-// BBTAG in-game menu, live settings/controls reload, slow-motion, and frame-step/rewind JNI bridge.
-extern "C" JNIEXPORT void JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeReloadConfig(JNIEnv*, jclass) {
-    reload_config_from_disk(false);
-    nx::plat::clear_touch_state();
-}
-extern "C" JNIEXPORT void JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeSetMenuPaused(JNIEnv*, jclass, jboolean paused) {
-    if (paused) nx::plat::clear_touch_state();
-    nx::plat::set_menu_paused(paused != JNI_FALSE);
-}
-extern "C" JNIEXPORT void JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeSetOverlaySuppressed(JNIEnv*, jclass, jboolean suppressed) {
-    nx::plat::set_touch_overlay_suppressed(suppressed != JNI_FALSE);
-}
-extern "C" JNIEXPORT void JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeSetUserFramePaused(JNIEnv*, jclass, jboolean paused) {
-    nx::plat::set_user_frame_paused(paused != JNI_FALSE);
-}
-extern "C" JNIEXPORT jboolean JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeIsUserFramePaused(JNIEnv*, jclass) {
-    return nx::plat::user_frame_paused() ? JNI_TRUE : JNI_FALSE;
-}
-extern "C" JNIEXPORT void JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeFrameStep(JNIEnv*, jclass) {
-    nx::plat::request_frame_step();
-}
-extern "C" JNIEXPORT void JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeFrameRewind(JNIEnv*, jclass) {
-    nx::plat::request_frame_rewind();
-}
-extern "C" JNIEXPORT jint JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeGetRewindOffset(JNIEnv*, jclass) {
-    return jint(nx::plat::frame_rewind_offset());
-}
-extern "C" JNIEXPORT jint JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeGetHistoryCount(JNIEnv*, jclass) {
-    return jint(nx::plat::frame_history_count());
-}
-extern "C" JNIEXPORT jint JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeGetSpeedPct(JNIEnv*, jclass) {
-    return jint(nx::plat::game_speed_pct());
-}
-extern "C" JNIEXPORT void JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeSetSpeedPct(JNIEnv*, jclass, jint pct) {
-    nx::plat::set_game_speed_pct(int(pct));
-}
-extern "C" JNIEXPORT jlong JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeGetFrameNumber(JNIEnv*, jclass) {
-    return jlong(nx::g_frame.load(std::memory_order_relaxed));
-}
-extern "C" JNIEXPORT void JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeLeaveGame(JNIEnv*, jclass) {
-    nx::plat::leave_game();
-}
+// Fighting-game in-game menu, live settings/controls reload, slow-motion, frame-step/rewind, and Instant Replay Studio JNI bridge.
+#define NX_DEFINE_GAME_ACTIVITY_JNI(PKG)                                                                                           \
+    extern "C" JNIEXPORT void JNICALL Java_##PKG##_GameActivity_nativeReloadConfig(JNIEnv*, jclass) {                              \
+        reload_config_from_disk(false);                                                                                            \
+        nx::plat::clear_touch_state();                                                                                             \
+    }                                                                                                                              \
+    extern "C" JNIEXPORT void JNICALL Java_##PKG##_GameActivity_nativeSetMenuPaused(JNIEnv*, jclass, jboolean paused) {            \
+        if (paused) nx::plat::clear_touch_state();                                                                                 \
+        nx::plat::set_menu_paused(paused != JNI_FALSE);                                                                            \
+    }                                                                                                                              \
+    extern "C" JNIEXPORT void JNICALL Java_##PKG##_GameActivity_nativeSetOverlaySuppressed(JNIEnv*, jclass, jboolean suppressed) { \
+        nx::plat::set_touch_overlay_suppressed(suppressed != JNI_FALSE);                                                           \
+    }                                                                                                                              \
+    extern "C" JNIEXPORT void JNICALL Java_##PKG##_GameActivity_nativeSetUserFramePaused(JNIEnv*, jclass, jboolean paused) {       \
+        nx::plat::set_user_frame_paused(paused != JNI_FALSE);                                                                      \
+    }                                                                                                                              \
+    extern "C" JNIEXPORT jboolean JNICALL Java_##PKG##_GameActivity_nativeIsUserFramePaused(JNIEnv*, jclass) {                     \
+        return nx::plat::user_frame_paused() ? JNI_TRUE : JNI_FALSE;                                                               \
+    }                                                                                                                              \
+    extern "C" JNIEXPORT void JNICALL Java_##PKG##_GameActivity_nativeFrameStep(JNIEnv*, jclass) {                                 \
+        nx::plat::request_frame_step();                                                                                            \
+    }                                                                                                                              \
+    extern "C" JNIEXPORT void JNICALL Java_##PKG##_GameActivity_nativeFrameRewind(JNIEnv*, jclass) {                               \
+        nx::plat::request_frame_rewind();                                                                                          \
+    }                                                                                                                              \
+    extern "C" JNIEXPORT jint JNICALL Java_##PKG##_GameActivity_nativeGetRewindOffset(JNIEnv*, jclass) {                           \
+        return jint(nx::plat::frame_rewind_offset());                                                                              \
+    }                                                                                                                              \
+    extern "C" JNIEXPORT jint JNICALL Java_##PKG##_GameActivity_nativeGetHistoryCount(JNIEnv*, jclass) {                           \
+        return jint(nx::plat::frame_history_count());                                                                              \
+    }                                                                                                                              \
+    extern "C" JNIEXPORT jint JNICALL Java_##PKG##_GameActivity_nativeGetSpeedPct(JNIEnv*, jclass) {                               \
+        return jint(nx::plat::game_speed_pct());                                                                                   \
+    }                                                                                                                              \
+    extern "C" JNIEXPORT void JNICALL Java_##PKG##_GameActivity_nativeSetSpeedPct(JNIEnv*, jclass, jint pct) {                     \
+        nx::plat::set_game_speed_pct(int(pct));                                                                                    \
+    }                                                                                                                              \
+    extern "C" JNIEXPORT jlong JNICALL Java_##PKG##_GameActivity_nativeGetFrameNumber(JNIEnv*, jclass) {                           \
+        return jlong(nx::g_frame.load(std::memory_order_relaxed));                                                                 \
+    }                                                                                                                              \
+    extern "C" JNIEXPORT void JNICALL Java_##PKG##_GameActivity_nativeLeaveGame(JNIEnv*, jclass) {                                 \
+        nx::plat::leave_game();                                                                                                    \
+    }                                                                                                                              \
+    extern "C" JNIEXPORT jboolean JNICALL Java_##PKG##_GameActivity_nativeEnterInstantReplay(JNIEnv*, jclass, jboolean fromPause) {\
+        nx::plat::clear_touch_state();                                                                                             \
+        return nx::plat::enter_instant_replay(fromPause != JNI_FALSE) ? JNI_TRUE : JNI_FALSE;                                      \
+    }                                                                                                                              \
+    extern "C" JNIEXPORT void JNICALL Java_##PKG##_GameActivity_nativeExitInstantReplay(JNIEnv*, jclass) {                         \
+        nx::plat::clear_touch_state();                                                                                             \
+        nx::plat::exit_instant_replay();                                                                                           \
+    }                                                                                                                              \
+    extern "C" JNIEXPORT jboolean JNICALL Java_##PKG##_GameActivity_nativeIsInstantReplayActive(JNIEnv*, jclass) {                 \
+        return nx::plat::instant_replay_active() ? JNI_TRUE : JNI_FALSE;                                                           \
+    }                                                                                                                              \
+    extern "C" JNIEXPORT jboolean JNICALL Java_##PKG##_GameActivity_nativeConsumeReplayExitRequest(JNIEnv*, jclass) {              \
+        return nx::plat::consume_instant_replay_exit_request() ? JNI_TRUE : JNI_FALSE;                                             \
+    }                                                                                                                              \
+    extern "C" JNIEXPORT void JNICALL Java_##PKG##_GameActivity_nativeGetReplayStatus(JNIEnv* env, jclass, jintArray intsOut,      \
+                                                                                      jfloatArray floatsOut) {                     \
+        auto st = nx::plat::instant_replay_status();                                                                               \
+        if (intsOut && env->GetArrayLength(intsOut) >= 12) {                                                                       \
+            jint buf[12] = {                                                                                                       \
+                st.active ? 1 : 0,                                                                                                 \
+                st.playing ? 1 : 0,                                                                                                \
+                st.reverse ? 1 : 0,                                                                                                \
+                st.hud_hidden ? 1 : 0,                                                                                             \
+                st.frame_index,                                                                                                    \
+                st.clip_count,                                                                                                     \
+                st.loop_a,                                                                                                         \
+                st.loop_b,                                                                                                         \
+                st.speed_pct,                                                                                                      \
+                jint(st.width),                                                                                                    \
+                jint(st.height),                                                                                                   \
+                (st.yuv ? 1 : 0) | (st.trim_active ? 2 : 0) | (st.exit_requested ? 4 : 0) | ((st.cam_rot & 3) << 3)               \
+            };                                                                                                                     \
+            env->SetIntArrayRegion(intsOut, 0, 12, buf);                                                                           \
+        }                                                                                                                          \
+        if (floatsOut && env->GetArrayLength(floatsOut) >= 3) {                                                                    \
+            jfloat fbuf[3] = {st.zoom, st.cam_x, st.cam_y};                                                                        \
+            env->SetFloatArrayRegion(floatsOut, 0, 3, fbuf);                                                                       \
+        }                                                                                                                          \
+    }                                                                                                                              \
+    extern "C" JNIEXPORT void JNICALL Java_##PKG##_GameActivity_nativeReplayTogglePlay(JNIEnv*, jclass) {                          \
+        nx::plat::replay_toggle_play();                                                                                            \
+    }                                                                                                                              \
+    extern "C" JNIEXPORT void JNICALL Java_##PKG##_GameActivity_nativeReplaySetPlaying(JNIEnv*, jclass, jboolean playing) {        \
+        nx::plat::replay_set_playing(playing != JNI_FALSE);                                                                        \
+    }                                                                                                                              \
+    extern "C" JNIEXPORT void JNICALL Java_##PKG##_GameActivity_nativeReplayToggleReverse(JNIEnv*, jclass) {                       \
+        nx::plat::replay_toggle_reverse();                                                                                         \
+    }                                                                                                                              \
+    extern "C" JNIEXPORT void JNICALL Java_##PKG##_GameActivity_nativeReplayStep(JNIEnv*, jclass, jint delta) {                    \
+        nx::plat::replay_step_frames(int(delta));                                                                                  \
+    }                                                                                                                              \
+    extern "C" JNIEXPORT void JNICALL Java_##PKG##_GameActivity_nativeReplayScrub(JNIEnv*, jclass, jint frameIndex) {              \
+        nx::plat::replay_scrub_to(int(frameIndex));                                                                                \
+    }                                                                                                                              \
+    extern "C" JNIEXPORT void JNICALL Java_##PKG##_GameActivity_nativeReplaySetSpeed(JNIEnv*, jclass, jint pct) {                  \
+        nx::plat::replay_set_speed_pct(int(pct));                                                                                  \
+    }                                                                                                                              \
+    extern "C" JNIEXPORT void JNICALL Java_##PKG##_GameActivity_nativeReplayCycleSpeed(JNIEnv*, jclass, jint dir) {                \
+        nx::plat::replay_cycle_speed(int(dir));                                                                                    \
+    }                                                                                                                              \
+    extern "C" JNIEXPORT void JNICALL Java_##PKG##_GameActivity_nativeReplayToggleAbLoop(JNIEnv*, jclass) {                        \
+        nx::plat::replay_toggle_ab_loop();                                                                                         \
+    }                                                                                                                              \
+    extern "C" JNIEXPORT void JNICALL Java_##PKG##_GameActivity_nativeReplayClearAbLoop(JNIEnv*, jclass) {                         \
+        nx::plat::replay_clear_ab_loop();                                                                                          \
+    }                                                                                                                              \
+    extern "C" JNIEXPORT void JNICALL Java_##PKG##_GameActivity_nativeReplayJumpStart(JNIEnv*, jclass) {                           \
+        nx::plat::replay_jump_start();                                                                                             \
+    }                                                                                                                              \
+    extern "C" JNIEXPORT void JNICALL Java_##PKG##_GameActivity_nativeReplayToggleTrim(JNIEnv*, jclass) {                          \
+        nx::plat::replay_toggle_trim();                                                                                            \
+    }                                                                                                                              \
+    extern "C" JNIEXPORT void JNICALL Java_##PKG##_GameActivity_nativeReplayPanBy(JNIEnv*, jclass, jfloat dx, jfloat dy) {         \
+        nx::plat::replay_pan_by(float(dx), float(dy));                                                                             \
+    }                                                                                                                              \
+    extern "C" JNIEXPORT void JNICALL Java_##PKG##_GameActivity_nativeReplayZoomBy(JNIEnv*, jclass, jfloat factor, jfloat fx,      \
+                                                                                   jfloat fy) {                                    \
+        nx::plat::replay_zoom_by(float(factor), float(fx), float(fy));                                                             \
+    }                                                                                                                              \
+    extern "C" JNIEXPORT void JNICALL Java_##PKG##_GameActivity_nativeReplayResetCamera(JNIEnv*, jclass) {                         \
+        nx::plat::replay_reset_camera();                                                                                           \
+    }                                                                                                                              \
+    extern "C" JNIEXPORT void JNICALL Java_##PKG##_GameActivity_nativeReplayCycleZoomPreset(JNIEnv*, jclass) {                     \
+        nx::plat::replay_cycle_zoom_preset();                                                                                      \
+    }                                                                                                                              \
+    extern "C" JNIEXPORT void JNICALL Java_##PKG##_GameActivity_nativeReplayRotateCamera(JNIEnv*, jclass, jint quarterTurnsCw) {   \
+        nx::plat::replay_rotate_camera(int(quarterTurnsCw));                                                                       \
+    }                                                                                                                              \
+    extern "C" JNIEXPORT void JNICALL Java_##PKG##_GameActivity_nativeReplaySetCameraRot(JNIEnv*, jclass, jint quarterTurnsCw) {   \
+        nx::plat::replay_set_camera_rot(int(quarterTurnsCw));                                                                      \
+    }                                                                                                                              \
+    extern "C" JNIEXPORT void JNICALL Java_##PKG##_GameActivity_nativeReplayToggleHud(JNIEnv*, jclass) {                           \
+        nx::plat::replay_toggle_hud();                                                                                             \
+    }                                                                                                                              \
+    extern "C" JNIEXPORT void JNICALL Java_##PKG##_GameActivity_nativeReplaySetHoldScrub(JNIEnv*, jclass, jint dir) {              \
+        nx::plat::replay_set_hold_scrub(int(dir));                                                                                 \
+    }                                                                                                                              \
+    extern "C" JNIEXPORT void JNICALL Java_##PKG##_GameActivity_nativeReplayUpdatePad(JNIEnv*, jclass, jlong buttons, jfloat lx,   \
+                                                                                      jfloat ly, jfloat rx, jfloat ry, jfloat lt,  \
+                                                                                      jfloat rt) {                                 \
+        nx::plat::replay_update_pad(uint64_t(buttons), float(lx), float(ly), float(rx), float(ry), float(lt), float(rt),           \
+                                    nx::plat::monotonic_ns());                                                                     \
+    }
 
-// Instant Replay Studio JNI bridge (playback, slow-mo, rewind/forward, A-B loop, 2D camera zoom & pan, Switch controls).
-extern "C" JNIEXPORT jboolean JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeEnterInstantReplay(JNIEnv*, jclass, jboolean fromPause) {
-    nx::plat::clear_touch_state();
-    return nx::plat::enter_instant_replay(fromPause != JNI_FALSE) ? JNI_TRUE : JNI_FALSE;
-}
-extern "C" JNIEXPORT void JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeExitInstantReplay(JNIEnv*, jclass) {
-    nx::plat::clear_touch_state();
-    nx::plat::exit_instant_replay();
-}
-extern "C" JNIEXPORT jboolean JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeIsInstantReplayActive(JNIEnv*, jclass) {
-    return nx::plat::instant_replay_active() ? JNI_TRUE : JNI_FALSE;
-}
-extern "C" JNIEXPORT jboolean JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeConsumeReplayExitRequest(JNIEnv*, jclass) {
-    return nx::plat::consume_instant_replay_exit_request() ? JNI_TRUE : JNI_FALSE;
-}
-extern "C" JNIEXPORT void JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeGetReplayStatus(JNIEnv* env, jclass, jintArray intsOut, jfloatArray floatsOut) {
-    auto st = nx::plat::instant_replay_status();
-    if (intsOut && env->GetArrayLength(intsOut) >= 12) {
-        jint buf[12] = {
-            st.active ? 1 : 0,
-            st.playing ? 1 : 0,
-            st.reverse ? 1 : 0,
-            st.hud_hidden ? 1 : 0,
-            st.frame_index,
-            st.clip_count,
-            st.loop_a,
-            st.loop_b,
-            st.speed_pct,
-            jint(st.width),
-            jint(st.height),
-            (st.yuv ? 1 : 0) | (st.trim_active ? 2 : 0) | (st.exit_requested ? 4 : 0) | ((st.cam_rot & 3) << 3)
-        };
-        env->SetIntArrayRegion(intsOut, 0, 12, buf);
-    }
-    if (floatsOut && env->GetArrayLength(floatsOut) >= 3) {
-        jfloat fbuf[3] = {st.zoom, st.cam_x, st.cam_y};
-        env->SetFloatArrayRegion(floatsOut, 0, 3, fbuf);
-    }
-}
-extern "C" JNIEXPORT void JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeReplayTogglePlay(JNIEnv*, jclass) {
-    nx::plat::replay_toggle_play();
-}
-extern "C" JNIEXPORT void JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeReplaySetPlaying(JNIEnv*, jclass, jboolean playing) {
-    nx::plat::replay_set_playing(playing != JNI_FALSE);
-}
-extern "C" JNIEXPORT void JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeReplayToggleReverse(JNIEnv*, jclass) {
-    nx::plat::replay_toggle_reverse();
-}
-extern "C" JNIEXPORT void JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeReplayStep(JNIEnv*, jclass, jint delta) {
-    nx::plat::replay_step_frames(int(delta));
-}
-extern "C" JNIEXPORT void JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeReplayScrub(JNIEnv*, jclass, jint frameIndex) {
-    nx::plat::replay_scrub_to(int(frameIndex));
-}
-extern "C" JNIEXPORT void JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeReplaySetSpeed(JNIEnv*, jclass, jint pct) {
-    nx::plat::replay_set_speed_pct(int(pct));
-}
-extern "C" JNIEXPORT void JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeReplayCycleSpeed(JNIEnv*, jclass, jint dir) {
-    nx::plat::replay_cycle_speed(int(dir));
-}
-extern "C" JNIEXPORT void JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeReplayToggleAbLoop(JNIEnv*, jclass) {
-    nx::plat::replay_toggle_ab_loop();
-}
-extern "C" JNIEXPORT void JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeReplayClearAbLoop(JNIEnv*, jclass) {
-    nx::plat::replay_clear_ab_loop();
-}
-extern "C" JNIEXPORT void JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeReplayJumpStart(JNIEnv*, jclass) {
-    nx::plat::replay_jump_start();
-}
-extern "C" JNIEXPORT void JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeReplayToggleTrim(JNIEnv*, jclass) {
-    nx::plat::replay_toggle_trim();
-}
-extern "C" JNIEXPORT void JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeReplayPanBy(JNIEnv*, jclass, jfloat dx, jfloat dy) {
-    nx::plat::replay_pan_by(float(dx), float(dy));
-}
-extern "C" JNIEXPORT void JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeReplayZoomBy(JNIEnv*, jclass, jfloat factor, jfloat fx, jfloat fy) {
-    nx::plat::replay_zoom_by(float(factor), float(fx), float(fy));
-}
-extern "C" JNIEXPORT void JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeReplayResetCamera(JNIEnv*, jclass) {
-    nx::plat::replay_reset_camera();
-}
-extern "C" JNIEXPORT void JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeReplayCycleZoomPreset(JNIEnv*, jclass) {
-    nx::plat::replay_cycle_zoom_preset();
-}
-extern "C" JNIEXPORT void JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeReplayRotateCamera(JNIEnv*, jclass, jint quarterTurnsCw) {
-    nx::plat::replay_rotate_camera(int(quarterTurnsCw));
-}
-extern "C" JNIEXPORT void JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeReplaySetCameraRot(JNIEnv*, jclass, jint quarterTurnsCw) {
-    nx::plat::replay_set_camera_rot(int(quarterTurnsCw));
-}
-extern "C" JNIEXPORT void JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeReplayToggleHud(JNIEnv*, jclass) {
-    nx::plat::replay_toggle_hud();
-}
-extern "C" JNIEXPORT void JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeReplaySetHoldScrub(JNIEnv*, jclass, jint dir) {
-    nx::plat::replay_set_hold_scrub(int(dir));
-}
-extern "C" JNIEXPORT void JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeReplayUpdatePad(JNIEnv*, jclass, jlong buttons, jfloat lx, jfloat ly, jfloat rx, jfloat ry, jfloat lt, jfloat rt) {
-    nx::plat::replay_update_pad(uint64_t(buttons), float(lx), float(ly), float(rx), float(ry), float(lt), float(rt),
-                                nx::plat::monotonic_ns());
-}
+NX_DEFINE_GAME_ACTIVITY_JNI(io_github_bbtagrecomp)
+NX_DEFINE_GAME_ACTIVITY_JNI(io_github_avatarrecomp)
+#undef NX_DEFINE_GAME_ACTIVITY_JNI
 
 extern "C" JNIEXPORT void ANativeActivity_onCreate(ANativeActivity* activity, void* saved, size_t size) {
     g_activity = activity;

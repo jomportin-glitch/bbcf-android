@@ -4,7 +4,9 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -106,7 +108,7 @@ static bool tdata_range(const ModuleInfo& m, uint64_t& start, uint64_t& end) {
     }
     if (hi < lo || (hi - lo) / 8 + 1 < 15) return false;
     start = ld<uint64_t>(lo + 13 * 8), end = ld<uint64_t>(lo + 14 * 8);
-    return start <= end && end - start <= 0x1000 && start >= m.base && end <= m.base + 0x10000000;
+    return start <= end && end - start <= 0x2000 && start >= m.base && end <= m.base + 0x10000000;
 }
 
 static void init_module(CPU& c, const ModuleInfo& m) {
@@ -167,6 +169,23 @@ void boot() {
     static std::vector<std::unique_ptr<nce::NsoModule>> nso;
     const std::string exefs = plat::data_root() + "/exefs";
     const nxi::GameImage* image = game_image();
+    {
+        std::vector<uint8_t> npdm;
+        if (image) {
+            auto it = image->exefs().find("main.npdm");
+            if (it != image->exefs().end()) npdm = it->second;
+        } else {
+            std::ifstream nf(exefs + "/main.npdm", std::ios::binary);
+            if (nf) npdm.assign(std::istreambuf_iterator<char>(nf), std::istreambuf_iterator<char>());
+        }
+        if (npdm.size() >= 0x20 && std::memcmp(npdm.data(), "META", 4) == 0) {
+            uint32_t sys_res = 0, main_stack = 0;
+            std::memcpy(&sys_res, npdm.data() + 0x14, 4);
+            std::memcpy(&main_stack, npdm.data() + 0x1C, 4);
+            log("npdm: flags=%#x sys_res=%#x (%u MiB) main_stack=%#x", npdm[0xC], sys_res, sys_res >> 20, main_stack);
+            if (sys_res != 0) set_system_resource_size(sys_res);
+        }
+    }
 
     auto find_mod_exefs = [](const std::string& name) -> std::string {
         std::error_code ec;

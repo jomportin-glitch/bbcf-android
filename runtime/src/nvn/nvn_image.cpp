@@ -75,11 +75,11 @@ struct StorageKey {
                std::tie(o.memory, o.format, o.width, o.height, o.depth, o.levels, o.target, o.samples, o.swizzle);
     }
 };
-std::map<StorageKey, std::weak_ptr<GpuImage>> g_live_images;
+std::map<StorageKey, std::pair<uint64_t, std::weak_ptr<GpuImage>>> g_live_images;
 
 GpuImage* image_of(uint64_t guest) {
     Texture* t = get<Texture>(guest);
-    if (!t) return nullptr;
+    if (!t || t->target == 10) return nullptr;  // NVN_TEXTURE_TARGET_BUFFER is a texel buffer, not a VkImage
     if (t->image) return t->image.get();
     uint32_t swizzle = uint32_t(t->swizzle[0]) | uint32_t(t->swizzle[1]) << 8 | uint32_t(t->swizzle[2]) << 16 |
                   uint32_t(t->swizzle[3]) << 24;
@@ -94,7 +94,8 @@ GpuImage* image_of(uint64_t guest) {
     bool widened = t->format == 0x1 && t->pool_swizzle == 0x02010101u;
     if (share && t->memory && (old_rule ? t->pool_swizzle == 0 : !widened))
         if (auto it = g_live_images.find(key); it != g_live_images.end())
-            if (auto shared = it->second.lock(); shared && shared->image && !shared->alpha_from_r) {
+            if (auto shared = it->second.second.lock();
+                shared && shared->image && !shared->alpha_from_r && shared->pool_gen == it->second.first) {
                 static uint64_t shares = 0;
                 if (++shares % 1000 == 1) log("nvn/vk: %llu textures shared an image with another", (unsigned long long)shares);
                 t->image = shared;
@@ -108,10 +109,30 @@ GpuImage* image_of(uint64_t guest) {
                 return shared.get();
             }
     if ((t->image = reuse_image(*t))) return t->image.get();
+    // NX_BC_AUTOMIP=1: large panoramic L1 BC7 parallax backgrounds (width >= 3840, aspect >= 1.5, e.g. 5332x3000)
+    // have zero mipmaps and thrash Adreno 610's L1/L2 texture cache at 4x minification. Never touch smaller or
+    // square/portrait BC7 textures (e.g. 1012x1468 / 2752x1976 palettized character/Badgermole sprite sheets),
+    // because linear downscaling corrupts discrete palette indices encoded in the R channel.
+    static const bool bc_automip = [] {
+        const char* e = std::getenv("NX_BC_AUTOMIP");
+        return e && e[0] == '1';
+    }();
+    const bool want_bc_automip = bc_automip && (t->format == 0x4d || t->format == 0x4e) && t->target == 1 && !t->stride &&
+                                 t->levels <= 1 && t->depth <= 1 && t->width >= 3840 &&
+                                 uint64_t(t->width) * 2ull >= uint64_t(t->height) * 3ull;
+    static const bool bloom_rgba8 = [] {
+        const char* e = std::getenv("NX_BLOOM_RGBA8");
+        return e && e[0] == '1';
+    }();
     auto img = std::make_shared<GpuImage>();
-    img->format = bc_host_decode(t->format) ? bc_decoded_format(t->format) : vk_format(t->format);  // nvn_bc.cpp
+    img->format = (want_bc_automip || bc_host_decode(t->format))
+                      ? bc_decoded_format(t->format)
+                      : (bloom_rgba8 && t->res_scale > 0.0f && t->res_scale < 0.999f && t->format == 0x29)
+                            ? VK_FORMAT_R8G8B8A8_UNORM
+                            : vk_format(t->format);  // nvn_bc.cpp
     img->nvn_format = t->format;
     img->uw = t->uw;
+    img->res_scale = t->res_scale;
     if (t->format == 0x1 && t->pool_swizzle == 0x02010101u) {
         img->format = VK_FORMAT_R8G8B8A8_UNORM;
         img->alpha_from_r = true;
@@ -135,6 +156,36 @@ GpuImage* image_of(uint64_t guest) {
     uint32_t largest = std::max({img->width, img->height, img->depth}), fit = 1;
     while (largest >>= 1) fit++;
     img->levels = std::min(img->levels, fit);
+    if (want_bc_automip && img->levels == 1 && img->layers == 1 && img->depth == 1 && aspect == 0) {
+        VkFormatProperties bfp{};
+        p_vkGetPhysicalDeviceFormatProperties(vk_physical(), img->format, &bfp);
+        const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT |
+                                          VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+        if ((bfp.optimalTilingFeatures & need) == need) {
+            uint8_t shift = 0;
+            if (img->width > 3840 || img->height > 2160) {
+                VkFormat bc_fmt = vk_format(t->format);
+                VkFormatProperties src_fp{};
+                if (bc_fmt != VK_FORMAT_UNDEFINED) p_vkGetPhysicalDeviceFormatProperties(vk_physical(), bc_fmt, &src_fp);
+                shift = (src_fp.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT) ? 2 : 1;
+            } else if (img->width > 1920 || img->height > 1080) {
+                shift = 1;
+            }
+            if (shift) {
+                img->decode_shift = shift;
+                img->width = std::max(1u, img->width >> shift);
+                img->height = std::max(1u, img->height >> shift);
+            }
+            uint32_t m = std::max(img->width, img->height), lv = 1;
+            while (m >>= 1) lv++;
+            img->levels = lv;
+            img->auto_mips = lv > 1;
+            static int logged = 0;
+            if (logged++ < 8)
+                log("nvn/vk: bc_automip %ux%u -> %ux%u (%u mips, fmt %#x)", t->width, t->height, img->width,
+                    img->height, img->levels, t->format);
+        }
+    }
     img->view_type = is3d             ? VK_IMAGE_VIEW_TYPE_3D
                      : t->target == 9 ? VK_IMAGE_VIEW_TYPE_CUBE_ARRAY
                      : cube           ? VK_IMAGE_VIEW_TYPE_CUBE
@@ -210,6 +261,24 @@ GpuImage* image_of(uint64_t guest) {
         img->storage = !no_storage && !compressed && !aspect && (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT);
         if (img->storage) ci.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
     }
+    constexpr VkComponentSwizzle kSwizzle[] = {VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ONE, VK_COMPONENT_SWIZZLE_R,
+                                               VK_COMPONENT_SWIZZLE_G,    VK_COMPONENT_SWIZZLE_B,   VK_COMPONENT_SWIZZLE_A};
+    img->swizzle = {kSwizzle[t->swizzle[0]], kSwizzle[t->swizzle[1]], kSwizzle[t->swizzle[2]], kSwizzle[t->swizzle[3]]};
+    if (img->levels == 1 && img->layers == 1 && img->depth == 1 && img->view_type == VK_IMAGE_VIEW_TYPE_2D &&
+        img->aspect == VK_IMAGE_ASPECT_COLOR_BIT && !img->alpha_from_r && img->width <= 2048 && img->height <= 2048) {
+        uint32_t sw = uint32_t(img->swizzle.r) | (uint32_t(img->swizzle.g) << 8) |
+                      (uint32_t(img->swizzle.b) << 16) | (uint32_t(img->swizzle.a) << 24);
+        uint8_t fl = (img->storage ? 1u : 0u) | (img->mutable_format ? 2u : 0u) | (img->cube_compat ? 4u : 0u);
+        ImagePoolKey pk{img->format, img->nvn_format, img->width,  img->height, img->depth,
+                        img->levels, img->layers,     img->view_type, img->aspect, sw, fl};
+        if (auto pooled = pop_pooled_image(pk)) {
+            pooled->uw = t->uw;
+            pooled->res_scale = t->res_scale;
+            t->image = pooled;
+            if (t->memory) g_live_images[key] = {pooled->pool_gen, pooled};
+            return pooled.get();
+        }
+    }
     ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     if (!image_supported(ci, t->format)) return nullptr;
     if (!check(p_vkCreateImage(vk_device(), &ci, nullptr, &img->image), "vkCreateImage")) return nullptr;
@@ -220,9 +289,6 @@ GpuImage* image_of(uint64_t guest) {
     ai.memoryTypeIndex = memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     if (!check(p_vkAllocateMemory(vk_device(), &ai, nullptr, &img->memory), "vkAllocateMemory")) return nullptr;
     p_vkBindImageMemory(vk_device(), img->image, img->memory, 0);
-    constexpr VkComponentSwizzle kSwizzle[] = {VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ONE, VK_COMPONENT_SWIZZLE_R,
-                                               VK_COMPONENT_SWIZZLE_G,    VK_COMPONENT_SWIZZLE_B,   VK_COMPONENT_SWIZZLE_A};
-    img->swizzle = {kSwizzle[t->swizzle[0]], kSwizzle[t->swizzle[1]], kSwizzle[t->swizzle[2]], kSwizzle[t->swizzle[3]]};
     VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
     vi.image = img->image;
     vi.viewType = img->view_type;
@@ -237,7 +303,7 @@ GpuImage* image_of(uint64_t guest) {
             (unsigned long long)created, (unsigned long long)guest, (unsigned long long)t->memory,
             img->width, img->height, img->layers, img->levels, t->target, t->format, int(img->format));
     t->image = img;
-    if (t->memory) g_live_images[key] = img;
+    if (t->memory) g_live_images[key] = {img->pool_gen, img};
     return img.get();
 }
 

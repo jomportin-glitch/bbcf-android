@@ -57,19 +57,29 @@ std::shared_ptr<Service> common_state_getter() {
             return 0u;
         };
         // NX_HANDHELD=1: handheld mode, so the game renders for 1280x720 (a lighter GPU load) instead of docked 1080p.
-        static const bool handheld = std::getenv("NX_HANDHELD") != nullptr;
+        static const bool handheld = [] {
+            const char* e = std::getenv("NX_HANDHELD");
+            return e && e[0] != '0';
+        }();
         s.cmds[5] = [](IpcCtx& c) { c.push<uint8_t>(handheld ? 0 : 1); return 0u; };   // GetOperationMode
         s.cmds[6] = [](IpcCtx& c) { c.push<uint32_t>(handheld ? 0 : 1); return 0u; };  // GetPerformanceMode
         s.cmds[9] = [](IpcCtx& c) { c.push<uint8_t>(1); return 0u; };   // GetCurrentFocusState: in focus
         // SetCpuBoostMode(CpuBoostMode): Wonder asks for the boost around every load. A PC has no clock to raise, so
         // the request is taken and dropped (no output). Same answer as the generic stub, without its log line.
         s.cmds[66] = [](IpcCtx&) { return 0u; };
-        // NX_RENDER_RES=<w>x<h>: the size the game renders at, while it stays docked (a resolution scale: the game sizes
-        // its window textures and targets from this answer; the present step stretches the picture to the window).
+        // NX_RENDER_RES: in handheld mode, 540p/480p/360p are handled by NVN render-target downscaling (nvn_ultrawide.cpp)
+        // so the guest stays at 1280x720 and does not double-scale its own viewports.
         static const std::pair<uint32_t, uint32_t> res = [] {
             uint32_t w = handheld ? 1280 : 1920, h = handheld ? 720 : 1080, rw = 0, rh = 0;
-            if (const char* e = std::getenv("NX_RENDER_RES"); e && std::sscanf(e, "%ux%u", &rw, &rh) == 2 && rw >= 320 && rh >= 180)
-                w = rw, h = rh;
+            if (!handheld) {
+                if (const char* e = std::getenv("NX_RENDER_RES")) {
+                    if (std::sscanf(e, "%ux%u", &rw, &rh) == 2 && rw >= 320 && rh >= 180)
+                        w = rw, h = rh;
+                    else if (std::strcmp(e, "720p") == 0) w = 1280, h = 720;
+                    else if (std::strcmp(e, "900p") == 0) w = 1600, h = 900;
+                    else if (std::strcmp(e, "1080p") == 0) w = 1920, h = 1080;
+                }
+            }
             return std::pair<uint32_t, uint32_t>{w, h};
         }();
         s.cmds[60] = [](IpcCtx& c) {  // GetDefaultDisplayResolution
@@ -268,7 +278,10 @@ std::shared_ptr<Service> application_functions() {
             return 0u;
         };
         s.cmds[151] = [](IpcCtx&) { return 0x2A80u; };  // TryPopFromNotificationStorageChannel: none
-        s.cmds[210] = [](IpcCtx&) { return 0u; };  // UnsetGameCardEject... (stub)
+        s.cmds[210] = [](IpcCtx& c) {  // [20.0.0+] returns an unsignaled system event copy handle
+            c.out_copy.push_back(event_handle(std::make_shared<EventState>()));
+            return 0u;
+        };
     });
 }
 
