@@ -82,8 +82,10 @@ struct File {
     FILE* f;
     std::string path;
     const nxi::GameImage::Entry* entry = nullptr;  // a RomFS file of the game image (f is null)
+    int aoc_index = -1;                            // -1 = main RomFS, >= 0 = AOC/DLC index
     File(FILE* file, std::string p) : f(file), path(std::move(p)) {}
-    File(const nxi::GameImage::Entry* e, std::string p) : f(nullptr), path(std::move(p)), entry(e) {}
+    File(const nxi::GameImage::Entry* e, int aoc, std::string p)
+        : f(nullptr), path(std::move(p)), entry(e), aoc_index(aoc) {}
     File(const File&) = delete;  // owns the FILE: one instance only
     File& operator=(const File&) = delete;
     ~File() {
@@ -133,9 +135,9 @@ std::string cstr(uint64_t p) { return p ? std::string(reinterpret_cast<const cha
 
 fs::path mod_file(const std::string& rel);
 
-// Mounts served from the game image (the RomFS read in place). They keep a host folder in g_mounts too, only so the
-// runtime's virtual files (add_virtual_file) still match their paths.
-std::map<std::string, bool> g_image_mounts;
+// Mounts served from the game image (RomFS read in place): -1 = main RomFS, >= 0 = AOC/DLC index.
+// They keep a host folder in g_mounts too, only so the runtime's virtual files (add_virtual_file) still match.
+std::map<std::string, int> g_image_mounts;
 
 // "mount:/a/b" -> host path; empty when the mount is unknown.
 fs::path resolve(const std::string& guest) {
@@ -145,7 +147,8 @@ fs::path resolve(const std::string& guest) {
     if (it == g_mounts.end()) return {};
     std::string rest = guest.substr(colon + 1);
     while (!rest.empty() && (rest[0] == '/' || rest[0] == '\\')) rest.erase(0, 1);
-    if (it->first == "rom" || g_image_mounts.count(it->first)) {
+    auto im = g_image_mounts.find(it->first);
+    if (it->first == "rom" || (im != g_image_mounts.end() && im->second < 0)) {
         if (fs::path mp = mod_file(game_image_path(rest)); !mp.empty()) return mp;
     }
     return it->second / fs::u8path(rest);
@@ -157,12 +160,27 @@ void mount(const std::string& name, const fs::path& p) {
     log("fs: mounted %s: -> %s", name.c_str(), p.string().c_str());
 }
 
-// The RomFS path of `guest` when its mount is served from the game image.
-bool image_rel(const std::string& guest, std::string& rel) {
+// The RomFS path (and AOC index, -1 for main RomFS) of `guest` when its mount is served from the game image.
+bool image_rel(const std::string& guest, std::string& rel, int& aoc_index) {
     auto colon = guest.find(':');
-    if (colon == std::string::npos || !g_image_mounts.count(guest.substr(0, colon))) return false;
+    if (colon == std::string::npos) return false;
+    auto it = g_image_mounts.find(guest.substr(0, colon));
+    if (it == g_image_mounts.end()) return false;
+    aoc_index = it->second;
     rel = game_image_path(guest.substr(colon + 1));
     return true;
+}
+
+const nxi::GameImage::Entry* image_find(int aoc, const std::string& rel) {
+    return aoc >= 0 ? game_image()->aoc_find(aoc, rel) : game_image()->find(rel);
+}
+
+std::vector<std::pair<std::string, nxi::GameImage::Entry>> image_list(int aoc, const std::string& rel) {
+    return aoc >= 0 ? game_image()->aoc_list(aoc, rel) : game_image()->list(rel);
+}
+
+uint64_t image_read(int aoc, const nxi::GameImage::Entry& e, uint64_t off, void* dst, uint64_t n) {
+    return aoc >= 0 ? game_image()->aoc_read(aoc, e, off, dst, n) : game_image()->read(e, off, dst, n);
 }
 
 // ---- mods (LayeredFS style) -----------------------------------------------------------------------------------
@@ -307,13 +325,61 @@ void MountRom(CPU& c) {
     scan_mods();
     if (game_image()) {
         g_mounts[name] = data_root() / "extract" / "romfs";
-        g_image_mounts[name] = true;
+        g_image_mounts[name] = -1;
         log("fs: mounted %s: -> the game file's RomFS", name.c_str());
     } else {
         mount(name, data_root() / "extract" / "romfs");
     }
     c.x[0] = kOk;
 }
+
+bool has_aoc_index(int index) {
+    if (index <= 0) return false;
+    if (const nxi::GameImage* img = game_image()) return img->has_aoc(index);
+    std::error_code ec;
+    return fs::is_directory(data_root() / "extract" / "aoc" / std::to_string(index), ec);
+}
+
+void query_mount_aoc(CPU& c, int index) {
+    if (!has_aoc_index(index)) {
+        log("fs: QueryMountAddOnContentCacheSize(index=%d) -> not found", index);
+        c.x[0] = kTargetNotFound;
+        return;
+    }
+    if (c.x[0]) st<uint64_t>(c.x[0], 0x1000);
+    c.x[0] = kOk;
+}
+
+void QueryMountAddOnContentCacheSize(CPU& c) { query_mount_aoc(c, int(int32_t(c.x[1]))); }
+void QueryMountAddOnContentCacheSizeApp(CPU& c) { query_mount_aoc(c, int(int32_t(c.x[2]))); }
+
+void mount_aoc(CPU& c, const std::string& name, int index) {
+    std::lock_guard lk(g_fs);
+    if (const nxi::GameImage* img = game_image()) {
+        if (!img->has_aoc(index)) {
+            log("fs: MountAddOnContent(%s:, index=%d) -> not found", name.c_str(), index);
+            c.x[0] = kTargetNotFound;
+            return;
+        }
+        g_mounts[name] = data_root() / "extract" / "aoc" / std::to_string(index);
+        g_image_mounts[name] = index;
+        log("fs: mounted %s: -> AOC #%d (%zu files)", name.c_str(), index, img->aoc_file_count(index));
+        c.x[0] = kOk;
+        return;
+    }
+    fs::path p = data_root() / "extract" / "aoc" / std::to_string(index);
+    std::error_code ec;
+    if (!fs::is_directory(p, ec)) {
+        log("fs: MountAddOnContent(%s:, index=%d) -> folder not found", name.c_str(), index);
+        c.x[0] = kTargetNotFound;
+        return;
+    }
+    mount(name, p);
+    c.x[0] = kOk;
+}
+
+void MountAddOnContent(CPU& c) { mount_aoc(c, cstr(c.x[0]), int(int32_t(c.x[1]))); }
+void MountAddOnContentApp(CPU& c) { mount_aoc(c, cstr(c.x[0]), int(int32_t(c.x[2]))); }
 
 std::string g_save_override;  // set_save_dir (netplay)
 
@@ -407,15 +473,17 @@ void GetEntryType(CPU& c) {  // (DirectoryEntryType* out, path)
         c.x[0] = kOk;
         return;
     }
-    if (std::string rel; image_rel(cstr(c.x[1]), rel)) {
-        if (!mod_file(rel).empty()) {
+    std::string rel;
+    int aoc = -1;
+    if (image_rel(cstr(c.x[1]), rel, aoc)) {
+        if (aoc < 0 && !mod_file(rel).empty()) {
             st<uint32_t>(c.x[0], 1);
             c.x[0] = kOk;
             return;
         }
-        const nxi::GameImage::Entry* e = game_image()->find(rel);
+        const nxi::GameImage::Entry* e = image_find(aoc, rel);
         if (e) st<uint32_t>(c.x[0], e->dir ? 0 : 1);
-        else if (mod_has_dir(rel)) st<uint32_t>(c.x[0], 0), e = &kModDir;
+        else if (aoc < 0 && mod_has_dir(rel)) st<uint32_t>(c.x[0], 0), e = &kModDir;
         c.x[0] = e ? kOk : kPathNotFound;
         return;
     }
@@ -449,30 +517,35 @@ void OpenFile(CPU& c) {  // (FileHandle* out, path, int mode: 1 read, 2 write, 4
         c.x[0] = kOk;
         return;
     }
-    if (std::string rel; image_rel(guest, rel)) {  // the game image's RomFS: read only
-        if (fs::path mp = mod_file(rel); !mp.empty()) {  // a mod's file replaces (or adds to) the game's
-            if (FILE* f = plat::fopen_utf8(utf8(mp), "rb")) {
-                uint64_t h = g_next++;
-                g_files[h] = std::make_shared<File>(f, guest);
-                st<uint64_t>(c.x[0], h);
-                note_open("OpenFile", guest, "ok (mod)");
-                log("fs: mod file %s", rel.c_str());
-                c.x[0] = kOk;
-                return;
+    std::string rel;
+    int aoc = -1;
+    if (image_rel(guest, rel, aoc)) {  // the game image's RomFS (or AOC RomFS): read only
+        if (aoc < 0) {
+            if (fs::path mp = mod_file(rel); !mp.empty()) {  // a mod's file replaces (or adds to) the game's
+                if (FILE* f = plat::fopen_utf8(utf8(mp), "rb")) {
+                    uint64_t h = g_next++;
+                    g_files[h] = std::make_shared<File>(f, guest);
+                    st<uint64_t>(c.x[0], h);
+                    note_open("OpenFile", guest, "ok (mod)");
+                    log("fs: mod file %s", rel.c_str());
+                    c.x[0] = kOk;
+                    return;
+                }
             }
         }
-        const nxi::GameImage::Entry* e = game_image()->find(rel);
+        const nxi::GameImage::Entry* e = image_find(aoc, rel);
         if (!e || e->dir) {
-            note_open("OpenFile", guest, "not in the game file");
-            if (trace_fs()) log("fs: OpenFile(%s) not found in the game file", guest.c_str());
+            note_open("OpenFile", guest, aoc >= 0 ? "not in AOC" : "not in the game file");
+            if (trace_fs()) log("fs: OpenFile(%s) not found in %s", guest.c_str(), aoc >= 0 ? "AOC" : "game file");
             c.x[0] = kPathNotFound;
             return;
         }
         uint64_t h = g_next++;
-        g_files[h] = std::make_shared<File>(e, guest);
+        g_files[h] = std::make_shared<File>(e, aoc, guest);
         st<uint64_t>(c.x[0], h);
-        note_open("OpenFile", guest, "ok (game file)");
-        if (trace_fs()) log("fs: OpenFile(%s, %d) -> %llu (game file)", guest.c_str(), mode, (unsigned long long)h);
+        note_open("OpenFile", guest, aoc >= 0 ? "ok (AOC)" : "ok (game file)");
+        if (trace_fs()) log("fs: OpenFile(%s, %d) -> %llu (%s)", guest.c_str(), mode, (unsigned long long)h,
+                            aoc >= 0 ? "AOC" : "game file");
         c.x[0] = kOk;
         return;
     }
@@ -540,7 +613,7 @@ uint64_t read_at(const File& file, int64_t off, uint64_t buf, uint64_t size) {
     }();
     if (delay_ns) plat::sleep_ns(delay_ns);
     uint64_t t0 = plat::monotonic_ns();
-    uint64_t n = file.entry ? game_image()->read(*file.entry, uint64_t(off), reinterpret_cast<void*>(buf), size)
+    uint64_t n = file.entry ? image_read(file.aoc_index, *file.entry, uint64_t(off), reinterpret_cast<void*>(buf), size)
                             : plat::read_at(file.f, off, reinterpret_cast<void*>(buf), size);
     uint64_t ms = (plat::monotonic_ns() - t0) / 1'000'000;
     if (g_trace) log("fs: read %s at %lld size %llu -> %llu", file.path.c_str(), (long long)off, (unsigned long long)size,
@@ -605,9 +678,11 @@ void OpenDirectory(CPU& c) {  // (DirectoryHandle* out, path, int mode: 1 dirs, 
     std::lock_guard lk(g_fs);
     fs::path p = resolve(cstr(c.x[1]));
     int mode = int(c.x[2]);
-    if (std::string rel; image_rel(cstr(c.x[1]), rel)) {
-        const nxi::GameImage::Entry* e = game_image()->find(rel);
-        bool in_game = e && e->dir, in_mod = mod_has_dir(rel);
+    std::string rel;
+    int aoc = -1;
+    if (image_rel(cstr(c.x[1]), rel, aoc)) {
+        const nxi::GameImage::Entry* e = image_find(aoc, rel);
+        bool in_game = e && e->dir, in_mod = aoc < 0 && mod_has_dir(rel);
         note_open("OpenDirectory", cstr(c.x[1]), in_game || in_mod ? "ok (game file)" : "not in the game file");
         if (!in_game && !in_mod) {
             c.x[0] = kPathNotFound;
@@ -618,23 +693,25 @@ void OpenDirectory(CPU& c) {  // (DirectoryHandle* out, path, int mode: 1 dirs, 
         // The game's folder merged with the same folder of each mod (a mod's file wins; new names are added).
         std::vector<std::pair<std::string, nxi::GameImage::Entry>> all;
         std::unordered_map<std::string, size_t> at;
-        if (in_game) all = game_image()->list(rel);
+        if (in_game) all = image_list(aoc, rel);
         for (size_t i = 0; i < all.size(); i++) at[all[i].first] = i;
         std::error_code ec;
-        for (auto& root : g_mod_roots) {
-            fs::path dir = rel.empty() ? root : root / fs::u8path(rel);
-            if (!safe_rel(rel) || !fs::is_directory(dir, ec)) continue;
-            for (auto& me : fs::directory_iterator(dir, ec)) {
-                auto u8 = me.path().filename().u8string();
-                std::string name(u8.begin(), u8.end());
-                nxi::GameImage::Entry en;
-                en.dir = me.is_directory(ec);
-                en.size = en.dir ? 0 : uint64_t(me.file_size(ec));
-                if (auto f = at.find(name); f != at.end()) {
-                    if (!(all[f->second].second.dir && en.dir)) all[f->second].second = en;  // dir + dir: keep
-                } else {
-                    at[name] = all.size();
-                    all.emplace_back(name, en);
+        if (aoc < 0) {
+            for (auto& root : g_mod_roots) {
+                fs::path dir = rel.empty() ? root : root / fs::u8path(rel);
+                if (!safe_rel(rel) || !fs::is_directory(dir, ec)) continue;
+                for (auto& me : fs::directory_iterator(dir, ec)) {
+                    auto u8 = me.path().filename().u8string();
+                    std::string name(u8.begin(), u8.end());
+                    nxi::GameImage::Entry en;
+                    en.dir = me.is_directory(ec);
+                    en.size = en.dir ? 0 : uint64_t(me.file_size(ec));
+                    if (auto f = at.find(name); f != at.end()) {
+                        if (!(all[f->second].second.dir && en.dir)) all[f->second].second = en;  // dir + dir: keep
+                    } else {
+                        at[name] = all.size();
+                        all.emplace_back(name, en);
+                    }
                 }
             }
         }
@@ -770,6 +847,12 @@ void DeleteDirectoryRecursively(CPU& c) {
 
 NX_HLE("_ZN2nn2fs22QueryMountRomCacheSizeEPm", QueryMountRomCacheSize);
 NX_HLE("_ZN2nn2fs8MountRomEPKcPvm", MountRom);
+NX_HLE("_ZN2nn2fs31QueryMountAddOnContentCacheSizeEPmi", QueryMountAddOnContentCacheSize);
+NX_HLE("_ZN2nn2fs31QueryMountAddOnContentCacheSizeEPmNS_13ApplicationIdEi", QueryMountAddOnContentCacheSizeApp);
+NX_HLE("_ZN2nn2fs17MountAddOnContentEPKciPvm", MountAddOnContent);
+NX_HLE("_ZN2nn2fs17MountAddOnContentEPKcNS_13ApplicationIdEiPvm", MountAddOnContentApp);
+NX_HLE("_ZN2nn2fs17MountAddOnContentEPKci", MountAddOnContent);
+NX_HLE("_ZN2nn2fs17MountAddOnContentEPKcNS_13ApplicationIdEi", MountAddOnContentApp);
 NX_HLE("_ZN2nn2fs14EnsureSaveDataERKNS_7account3UidE", EnsureSaveData);
 NX_HLE("_ZN2nn2fs13MountSaveDataEPKcRKNS_7account3UidE", MountSaveData);
 NX_HLE("_ZN2nn2fs7UnmountEPKc", Unmount);
@@ -831,14 +914,17 @@ std::string guest_to_host_path(const std::string& guest) {
     return p.empty() ? std::string() : utf8(p);
 }
 
-const nxi::GameImage::Entry* guest_to_image_entry(const std::string& guest) {
+const nxi::GameImage::Entry* guest_to_image_entry(const std::string& guest, int* out_aoc) {
     const nxi::GameImage* img = game_image();
     if (!img) return nullptr;
     std::lock_guard lk(g_fs);
     std::string rel;
-    if (!image_rel(guest, rel)) return nullptr;
-    const nxi::GameImage::Entry* e = img->find(rel);
-    return (e && !e->dir) ? e : nullptr;
+    int aoc = -1;
+    if (!image_rel(guest, rel, aoc)) return nullptr;
+    const nxi::GameImage::Entry* e = aoc >= 0 ? img->aoc_find(aoc, rel) : img->find(rel);
+    if (!e || e->dir) return nullptr;
+    if (out_aoc) *out_aoc = aoc;
+    return e;
 }
 
 std::string read_game_file(const std::string& relative_to_romfs) {

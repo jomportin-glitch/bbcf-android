@@ -240,7 +240,10 @@ File::~File() {
 
 bool File::read_at(uint64_t offset, void* dst, size_t size) {
     if (f) return seek(f, offset) && std::fread(dst, 1, size, f) == size;
-    if (img && entry) return img->read(*entry, offset, dst, size) == size;
+    if (img && entry) {
+        return (aoc_index >= 0 ? img->aoc_read(aoc_index, *entry, offset, dst, size)
+                               : img->read(*entry, offset, dst, size)) == size;
+    }
     return false;
 }
 
@@ -250,10 +253,11 @@ bool File::open(const std::string& host_path, std::string& error) {
     return parse_moov(error);
 }
 
-bool File::open(const nxi::GameImage* image, const nxi::GameImage::Entry* e, std::string& error) {
+bool File::open(const nxi::GameImage* image, const nxi::GameImage::Entry* e, std::string& error, int aoc) {
     if (!image || !e || e->dir) return error = "not in game image", false;
     img = image;
     entry = e;
+    aoc_index = aoc;
     return parse_moov(error);
 }
 

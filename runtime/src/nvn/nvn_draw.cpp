@@ -12,6 +12,7 @@
 #include <set>
 
 #include "nvn_draw_state.h"
+#include "nvn_replay_studio.h"
 #include "nvn_ultrawide.h"
 #include "platform.h"
 
@@ -248,6 +249,7 @@ void dispatch(VkCommandBuffer cb, const Cmd& c) {
     if (!gpu_args && (!x || !y || !z)) return;
     trace_compute_once(cs, x, y, z);  // 0, 0, 0 for GPU arguments
     trace_nan_dispatch(cs);
+    studio_record_dispatch(cs, x, y, z);
     std::vector<const ShaderInfo*> stages{cs};
     const ProgramLayout& layout = program_layout(stages);
     VkPipeline pipeline = compute_pipeline(cs, layout);
@@ -351,6 +353,7 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
     const auto* shaders = bound_graphics_shaders(combined);
     if (!shaders || shaders->empty()) {
         g_stats.no_program++;
+        studio_note_anomaly(kAnomalyNoProgram);
         return false;
     }
     const ShaderInfo* vs = nullptr;
@@ -452,6 +455,7 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
     DrawInputs in;
     if (!draw_inputs_shared(cb, vs, indexed, c, in)) {
         g_stats.no_indices++;
+        studio_note_anomaly(kAnomalyNoIndices);
         return false;
     }
     check_vertex_ranges(vs, fs, indexed, c, in);  // NX_CHECK_VERTS (nvn_written.cpp)
@@ -541,6 +545,7 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
     VkPipeline pipeline = graphics_pipeline(key, layout);
     if (!pipeline) {
         g_stats.no_pipeline++;
+        studio_note_anomaly(kAnomalyNoPipeline);
         return false;
     }
 
@@ -642,6 +647,8 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
         g_dump_request = ++g_dump_draws;
     }
     trace_draw(t, mode, indexed, c, vs, fs, g_textures.bindings, g_textures.handles);
+    studio_record_draw(t, mode, indexed, c, vs, fs, g_textures.resolved,
+                       t.color_count == 1 && !t.depth && t.colors[0] != 0);
     return true;
 }
 

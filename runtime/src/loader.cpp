@@ -20,6 +20,10 @@
 
 namespace nx {
 
+namespace nvn {
+void studio_log_line(const char* line);
+}
+
 bool g_trace = false;
 std::atomic<uint64_t> g_frame{0};
 
@@ -70,6 +74,7 @@ void log(const char* fmt, ...) {
         g_log_file = std::fopen(file.c_str(), "w");
     }
     plat::log_line(buf);
+    nvn::studio_log_line(buf);
     if (g_log_file) {
         std::fprintf(g_log_file, "%s\n", buf);
         std::fflush(g_log_file);

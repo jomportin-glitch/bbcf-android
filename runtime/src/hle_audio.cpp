@@ -18,6 +18,7 @@
 #include "diagnostics.h"
 #include "kernel.h"
 #include "platform.h"
+#include "touch_layout.h"
 
 namespace nx {
 
@@ -309,7 +310,13 @@ uint64_t renderer_vtable() {
             "_ZTVN2nn2sf6detail38ObjectImplFactoryWithStatefulAllocatorINS0_13InterfaceInfoINS_5audio6detail14IAudioRendererEE4_"
             "tABINS7_5_tO2NINS4_6server24AudioRendererManagerImpl17AudioRendererImplEE4typeES6_E4typeENS0_24StatefulAllocation"
             "PolicyINS0_16ExpHeapAllocatorEEEE6ObjectE");
-        // SDK 5.x (BlazBlue Central Fiction, etc.)
+        // SDK 5.x (BlazBlue Cross Tag Battle, etc. - no Ev)
+        if (!s)
+            s = find_symbol(
+                "_ZTVN2nn2sf6detail38ObjectImplFactoryWithStatefulAllocatorINS0_4impl6detail16ImplTemplateBaseINS_5audio6detail14"
+                "IAudioRendererES8_NS1_18EmplacedImplHolderINS6_6server24AudioRendererManagerImpl17AudioRendererImplEEESD_EENS0_24"
+                "StatefulAllocationPolicyINS0_16ExpHeapAllocatorEEEE6ObjectE");
+        // SDK 5.x (BlazBlue Central Fiction, etc. - with Ev)
         if (!s)
             s = find_symbol(
                 "_ZTVN2nn2sf6detail38ObjectImplFactoryWithStatefulAllocatorINS0_4impl6detail16ImplTemplateBaseINS_5audio6detail14"
@@ -327,6 +334,22 @@ uint64_t execute_rendering() {
         return s ? s : sdk_base() + kExecuteRendering;
     }();
     return f;
+}
+
+uint32_t render_system_offset() {
+    uint64_t fn = execute_rendering();
+    if (fn) {
+        for (int i = 0; i < 8; i++) {
+            uint32_t ins = ld<uint32_t>(fn + i * 4);
+            // add xd, x0, #imm (AArch64 encoding 0x91000000 | (imm << 10) | (rn << 5) | rd)
+            if ((ins & 0xFFC003E0u) == 0x91000000u) {
+                uint32_t imm = (ins >> 10) & 0xFFFu;
+                if ((ins >> 22) & 1) imm <<= 12;
+                if (imm >= 0x40 && imm <= 0x100) return imm;
+            }
+        }
+    }
+    return 0x60;
 }
 
 uint64_t find_renderer(uint64_t handle) {
@@ -414,12 +437,33 @@ void render_block_done(void* ctx) {
 void capture_device_sink(uint64_t proc) {  // proc: nn::audio::dsp::CommandListProcessor after Process
     // SDK 5.x has TargetSampleRate at +0x24 and uses the older command header (+4 size, +6 id, +0x10 enabled;
     // DownMix6chTo2ch = 13, DeviceSink = 15, name +0x14, buffers +0x118, inputs +0x120, indices +0x124).
-    // SDK 12/16 has TargetSampleRate at +0x28 (+4 enabled, +5 id, +6 size; DownMix = 17, DeviceSink = 19).
+    // SDK 12/16/18 use the modern command header (+4 enabled, +5 id, +6 size; DownMix = 17, DeviceSink = 19),
+    // though SDK 18 also has TargetSampleRate at +0x24. Detect header layout by probing the next command's magic.
     static const uint32_t rate_off =
         ldr_w0_offset("_ZNK2nn5audio3dsp20CommandListProcessor19GetTargetSampleRateEv", 0x28);
-    const bool old_cmd = rate_off == 0x24;
     uint64_t cmd = ld<uint64_t>(proc) + 0x20;  // the list header, then the commands (+8 is the cursor: at the end)
     uint32_t count = ld<uint32_t>(proc + 0x1c), samples = ld<uint32_t>(proc + 0x20), rate = ld<uint32_t>(proc + rate_off);
+    bool old_cmd = rate_off == 0x24;
+    if (count > 1 && ld<uint32_t>(cmd) == 0xcafebabe) {
+        auto valid_chain = [&](bool try_old) {
+            uint64_t p = cmd;
+            uint32_t lim = std::min<uint32_t>(count, 4);
+            for (uint32_t i = 0; i < lim; i++) {
+                if (ld<uint32_t>(p) != 0xcafebabe) return false;
+                int16_t st = try_old ? ld<int16_t>(p + 4) : ld<int16_t>(p + 6);
+                if (st < 0x10 || (st & 3) != 0) return false;
+                p += st;
+            }
+            return true;
+        };
+        if (rate_off == 0x24) {
+            if (valid_chain(true)) old_cmd = true;
+            else if (valid_chain(false)) old_cmd = false;
+        } else {
+            if (valid_chain(false)) old_cmd = false;
+            else if (valid_chain(true)) old_cmd = true;
+        }
+    }
     uint32_t frames = rate == 48000 ? samples : kFrame;  // other rates: the upsampler's 48 kHz buffers
     bool downmixed = false;
     for (uint32_t i = 0; i < count && ld<uint32_t>(cmd) == 0xcafebabe; i++) {
@@ -436,33 +480,51 @@ void capture_device_sink(uint64_t proc) {  // proc: nn::audio::dsp::CommandListP
                 const uint32_t idx_off = old_cmd ? 0x124u : 0x134u;
                 uint64_t buffers = ld<uint64_t>(cmd + buf_off);
                 uint32_t inputs = ld<uint32_t>(cmd + in_off);
+                // SDK 5.x DeviceSink can store channel indices as int8_t[6] (e.g. 00 01 ff ff) or int16_t[6] (00 00 01 00).
+                bool idx_is_u8 = old_cmd;
+                if (old_cmd && inputs >= 2) {
+                    int8_t b0 = ld<int8_t>(cmd + idx_off + 0);
+                    int8_t b1 = ld<int8_t>(cmd + idx_off + 1);
+                    int16_t w0 = ld<int16_t>(cmd + idx_off + 0);
+                    int16_t w1 = ld<int16_t>(cmd + idx_off + 2);
+                    if (b0 == 0 && b1 == 0 && w0 == 0 && w1 > 0 && w1 < 64) idx_is_u8 = false;
+                }
                 static bool once = false;
                 if (!once) {
                     once = true;
-                    log("audio: device sink '%s', %u inputs%s, %u samples at %u Hz (%s cmd layout)",
+                    log("audio: device sink '%s', %u inputs%s, %u samples at %u Hz (%s cmd layout, %s idx: %02x %02x %02x %02x)",
                         reinterpret_cast<const char*>(cmd + name_off), inputs,
-                        downmixed ? " (downmixed to stereo)" : "", samples, rate, old_cmd ? "SDK5" : "SDK12+");
+                        downmixed ? " (downmixed to stereo)" : "", samples, rate, old_cmd ? "SDK5" : "SDK12+",
+                        idx_is_u8 ? "i8" : "i16",
+                        unsigned(ld<uint8_t>(cmd + idx_off + 0)), unsigned(ld<uint8_t>(cmd + idx_off + 1)),
+                        unsigned(ld<uint8_t>(cmd + idx_off + 2)), unsigned(ld<uint8_t>(cmd + idx_off + 3)));
                 }
                 if (buffers && inputs && frames == kFrame) {
                     auto ch = [&](uint32_t k) {
-                        return reinterpret_cast<const int32_t*>(buffers + uint64_t(ld<int16_t>(cmd + idx_off + 2 * k)) * frames * 4);
+                        int idx = idx_is_u8 ? int(ld<int8_t>(cmd + idx_off + k))
+                                            : int(ld<int16_t>(cmd + idx_off + 2 * k));
+                        return (idx >= 0) ? reinterpret_cast<const int32_t*>(buffers + uint64_t(idx) * frames * 4) : nullptr;
                     };
                     const int32_t* l = ch(0);
                     const int32_t* r = inputs > 1 ? ch(1) : l;
-                    // Six channels without the sdk's own downmix (FL FR FC LFE RL RR): fold them to stereo here.
-                    const int32_t *c = nullptr, *rl = nullptr, *rr = nullptr;
-                    if (inputs >= 6 && !downmixed) c = ch(2), rl = ch(4), rr = ch(5);
-                    RenderLock lk(g_render.lock);
-                    for (int s = 0; s < kFrame; s++) {
-                        int64_t a = l[s], b = r[s];
-                        if (c) {
-                            a += (int64_t(c[s]) + rl[s]) * 707 / 1000;
-                            b += (int64_t(c[s]) + rr[s]) * 707 / 1000;
+                    if (!l) l = r;
+                    if (!r) r = l;
+                    if (l) {
+                        // Six channels without the sdk's own downmix (FL FR FC LFE RL RR): fold them to stereo here.
+                        const int32_t *c = nullptr, *rl = nullptr, *rr = nullptr;
+                        if (inputs >= 6 && !downmixed) c = ch(2), rl = ch(4), rr = ch(5);
+                        RenderLock lk(g_render.lock);
+                        for (int s = 0; s < kFrame; s++) {
+                            int64_t a = l[s], b = r[s];
+                            if (c && rl && rr) {
+                                a += (int64_t(c[s]) + rl[s]) * 707 / 1000;
+                                b += (int64_t(c[s]) + rr[s]) * 707 / 1000;
+                            }
+                            g_render.mix[2 * s] += int32_t(std::clamp<int64_t>(a, INT32_MIN, INT32_MAX));
+                            g_render.mix[2 * s + 1] += int32_t(std::clamp<int64_t>(b, INT32_MIN, INT32_MAX));
                         }
-                        g_render.mix[2 * s] += int32_t(std::clamp<int64_t>(a, INT32_MIN, INT32_MAX));
-                        g_render.mix[2 * s + 1] += int32_t(std::clamp<int64_t>(b, INT32_MIN, INT32_MAX));
+                        g_render.mixed = true;
                     }
-                    g_render.mixed = true;
                 }
             }
         }
@@ -602,9 +664,18 @@ void audio_render_thread(CPU& c) {
     log("audio: render thread running");
     uint64_t next = plat::monotonic_ns();
     for (;;) {
-        next += 5'000'000;
-        int64_t wait = int64_t(next - plat::monotonic_ns());
-        if (wait > 0) plat::sleep_ns(wait);
+        if (plat::frame_paused()) {
+            if (plat::consume_audio_render_step() == 0) {
+                plat::sleep_ns(6'000'000);
+                next = plat::monotonic_ns();
+                continue;
+            }
+            next = plat::monotonic_ns();
+        } else {
+            next += 5'000'000;
+            int64_t wait = int64_t(next - plat::monotonic_ns());
+            if (wait > 0) plat::sleep_ns(wait);
+        }
         std::vector<uint64_t> list;
         {
             std::lock_guard lk(g_renderers_lock);
@@ -676,13 +747,14 @@ void OpenAudioRenderer(CPU& c) {
     // opens the renderer in the automatic mode, where the ADSP renders on its own. Our 5 ms thread is that ADSP, so
     // the renderer is switched to manual/CPU; otherwise every call failed with 0x40299 and nothing was ever rendered
     // (streamed music never advanced, and the opening cutscene waited for it forever).
-    uint64_t system = impl + 0x60;
+    const uint32_t sys_off = render_system_offset();
+    uint64_t system = impl + sys_off;
     const uint32_t exec_off =
         ldr_w0_offset("_ZNK2nn5audio6server17AudioRenderSystem16GetExecutionModeEv", 0x2d0);
     const uint32_t dev_off =
         ldr_w0_offset("_ZNK2nn5audio6server17AudioRenderSystem18GetRenderingDeviceEv", 0x2d4);
-    log("audio: execution mode (+0x%x) %u, rendering device (+0x%x) %u -> 1, 1", exec_off,
-        ld<uint32_t>(system + exec_off), dev_off, ld<uint32_t>(system + dev_off));
+    log("audio: render system (+0x%x), execution mode (+0x%x) %u, rendering device (+0x%x) %u -> 1, 1", sys_off,
+        exec_off, ld<uint32_t>(system + exec_off), dev_off, ld<uint32_t>(system + dev_off));
     st<uint32_t>(system + exec_off, 1);
     st<uint32_t>(system + dev_off, 1);
     {

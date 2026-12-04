@@ -1062,8 +1062,9 @@ void ExtractorSetDataSource(CPU& c) {
     auto f = std::make_unique<mp4::File>();
     bool ok = !host.empty() && f->open(host, error);
     if (!ok) {
-        if (const nxi::GameImage::Entry* ie = guest_to_image_entry(e->path))
-            ok = f->open(game_image(), ie, error);
+        int aoc = -1;
+        if (const nxi::GameImage::Entry* ie = guest_to_image_entry(e->path, &aoc))
+            ok = f->open(game_image(), ie, error, aoc);
     }
     if (!ok) {
         log("movie: Extractor: %s (%s): %s", e->path.c_str(), host.c_str(), error.c_str());

@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <string>
 #include <atomic>
+#include <thread>
 #include <vector>
 #include <map>
 #ifdef __linux__
@@ -28,6 +29,10 @@
 #include "nvn.h"
 #include "nvn_ultrawide.h"
 #include "platform.h"
+#include "touch_layout.h"
+#if NX_NCE
+#include "nce/nce.h"
+#endif
 
 namespace nx {
 extern std::atomic<uint64_t> g_movie_gots;      // hle_movie.cpp
@@ -35,6 +40,7 @@ extern std::atomic<int64_t> g_movie_last_pts;
 void svc_profile_mark(int role);
 void svc_profile_report(uint64_t frames, int role);
 uint64_t display_period_ns();
+uint64_t effective_display_period_ns();
 extern std::atomic<uint64_t> g_tick_calls, g_yield_calls, g_sleep_calls;
 }
 namespace nx::nvn {
@@ -103,6 +109,10 @@ void av_sync(uint64_t now) {
     static uint64_t last = 0, n = 0;
     static double period = 33.3;
     static uint32_t applied = 0;
+    if (plat::game_speed_pct() < 100 || plat::frame_paused()) {
+        last = now;
+        return;
+    }
     if (last && now - last < 500'000'000ull) period += (double(now - last) / 1e6 - period) * 0.05;
     last = now;
     if (++n % 15) return;
@@ -256,13 +266,7 @@ std::atomic<bool> g_skip_next{false};     // the frame being recorded now: its p
 std::atomic<bool> g_replay_skips{false};  // the replay running now belongs to such a frame
 uint64_t g_frames_skipped = 0;
 
-int frameskip_mode() {
-    static const int mode = [] {
-        const char* e = std::getenv("NX_FRAMESKIP");
-        return e ? std::atoi(e) : 0;
-    }();
-    return mode;
-}
+int frameskip_mode() { return plat::frameskip_live_mode(); }
 
 void QueueSubmitCommands(CPU& c) {  // (NVNqueue*, int count, const NVNcommandHandle*)
     plat::perf_hint_thread();  // this thread replays: part of every frame (perf_hint.cpp)
@@ -600,20 +604,94 @@ void WindowSetPresentInterval(CPU& c) {
 // it the game runs as fast as it can once it is faster than 60 fps. A late frame is not snapped to the next vsync
 // (an 18 ms frame stays 18 ms, not 33). NX_NO_FRAME_LIMIT=1: unpaced.
 // Returns how late this present came against the schedule (0: on time, after any sleep).
-uint64_t pace_present(int interval) {
+uint64_t pace_present(int interval, bool reset_timer = false) {
     static const bool off = std::getenv("NX_NO_FRAME_LIMIT") != nullptr;
+    static uint64_t prev = 0;
     static uint64_t next = 0;
+    if (reset_timer) {
+        prev = 0;
+        next = 0;
+    }
     if (off || interval <= 0) return 0;
     uint64_t now = plat::monotonic_ns();
-    const uint64_t late = next && now > next ? now - next : 0;
-    if (next > now) plat::sleep_ns(next - now), now = plat::monotonic_ns();
+    const uint64_t late = (plat::game_speed_pct() < 100 || reset_timer) ? 0 : (next && now > next ? now - next : 0);
+    uint64_t gen = plat::game_speed_gen();
+    if (next > now && !plat::frame_paused()) {
+        for (;;) {
+            if (plat::frame_paused()) break;
+            now = plat::monotonic_ns();
+            if (plat::game_speed_gen() != gen) {
+                gen = plat::game_speed_gen();
+                uint64_t new_period = uint64_t(interval) * effective_display_period_ns();
+                next = prev ? prev + new_period : now;
+            }
+            if (now >= next) break;
+            plat::sleep_ns(int64_t(std::min<uint64_t>(next - now, 8'000'000ull)));
+        }
+        now = plat::monotonic_ns();
+    }
     static uint64_t presents = 0, at2 = 0;  // how often the game asks for 30 fps (interval 2), per 600 presents
     at2 += interval >= 2;
     if (++presents % 600 == 0)
         log("nvn: %llu of the last 600 presents at interval >= 2", (unsigned long long)at2), at2 = 0, log_wait_sites();
-    uint64_t period = uint64_t(interval) * display_period_ns();
-    next = (next > now || now - next < period ? next : now) + period;
+    uint64_t period = uint64_t(interval) * effective_display_period_ns();
+    prev = (next > now || (next && now - next < period) ? next : now);
+    next = prev + period;
     return late;
+}
+
+// Independent paused/Instant-Replay presentation pump.
+// When the user taps RP (or pauses) while the game thread is sleeping on VSync in hle_vi.cpp (which stops signaling
+// vsync immediately upon frame_paused()), the game thread never reaches QueuePresentTexture() until unpaused.
+// Running the paused-redraw / Instant Replay animation loop on its own lightweight thread ensures scrubbing,
+// playback, zoom/pan, and hiding touch controls ALWAYS work immediately regardless of where the game thread paused.
+std::mutex g_last_present_lock;
+uint64_t g_last_present_tex = 0;
+std::array<int32_t, 4> g_last_present_crop{0, 0, 0, 0};
+std::atomic<bool> g_stepping_now{false};
+
+void paused_present_pump() {
+    plat::set_thread_name("replay-pump");
+    bool was_paused = false;
+    for (;;) {
+        if (!plat::frame_paused() || g_stepping_now.load(std::memory_order_acquire)) {
+            was_paused = false;
+            plat::sleep_ns(16'000'000);
+            continue;
+        }
+#if NX_NCE
+        nce::sync_tick_offset();
+#endif
+        const uint64_t now_p = plat::monotonic_ns();
+        const bool entered = !was_paused;
+        was_paused = true;
+        const bool replay_anim = plat::tick_instant_replay(now_p);
+        if (!plat::instant_replay_active()) {
+            if (plat::poll_frame_hold_resume(now_p)) {
+                was_paused = false;
+                continue;
+            }
+        }
+        const bool need_redraw = entered || plat::consume_paused_redraw() || replay_anim;
+        if (need_redraw) {
+            uint64_t tex = 0;
+            std::array<int32_t, 4> crop{0, 0, 0, 0};
+            {
+                std::lock_guard lk(g_last_present_lock);
+                tex = g_last_present_tex;
+                crop = g_last_present_crop;
+            }
+            if (tex && plat::frame_paused() && !g_stepping_now.load(std::memory_order_acquire)) {
+                worker_wait(worker_run([tex, crop] { gpu_present(tex, crop.data(), true); }));
+            }
+        }
+        if (replay_anim) {
+            const uint64_t elapsed = plat::monotonic_ns() - now_p;
+            if (elapsed < 16'000'000ull) plat::sleep_ns(int64_t(16'000'000ull - elapsed));
+        } else {
+            plat::sleep_ns(4'000'000);
+        }
+    }
 }
 
 void QueuePresentTexture(CPU& c) {
@@ -635,18 +713,60 @@ void QueuePresentTexture(CPU& c) {
         static int next_slot = 0;
         const bool skipped = g_skip_next.load(std::memory_order_relaxed);
         worker_wait(queued[next_slot]);
+        uint64_t last_texture = 0;
+        std::array<int32_t, 4> last_crop{0, 0, 0, 0};
         if (int(c.x[2]) >= 0 && size_t(c.x[2]) < w->textures.size()) {
-            uint64_t texture = w->textures[size_t(c.x[2])];
-            std::array<int32_t, 4> crop{w->crop[0], w->crop[1], w->crop[2], w->crop[3]};
+            last_texture = w->textures[size_t(c.x[2])];
+            last_crop = {w->crop[0], w->crop[1], w->crop[2], w->crop[3]};
+            {
+                std::lock_guard lk(g_last_present_lock);
+                g_last_present_tex = last_texture;
+                g_last_present_crop = last_crop;
+            }
+            static std::once_flag pump_once;
+            std::call_once(pump_once, [] { std::thread(paused_present_pump).detach(); });
             if (skipped)
                 g_frames_skipped++;
             else
-                queued[next_slot] = worker_run([texture, crop] { gpu_present(texture, crop.data()); });
+                queued[next_slot] = worker_run([last_texture, last_crop] { gpu_present(last_texture, last_crop.data(), false); });
             next_slot ^= 1;
         }
-        const uint64_t late = pace_present(w->interval);
+        bool was_paused = false;
+        if (plat::frame_paused()) {
+            was_paused = true;
+            if (plat::consume_frame_step() > 0) {
+                g_stepping_now.store(true, std::memory_order_release);
+#if NX_NCE
+                nce::sync_tick_offset();
+#endif
+            } else {
+                g_stepping_now.store(false, std::memory_order_release);
+                worker_wait(queued[next_slot ^ 1]);
+                plat::request_paused_redraw();
+                while (plat::frame_paused()) {
+#if NX_NCE
+                    nce::sync_tick_offset();
+#endif
+                    if (plat::consume_frame_step() > 0) {
+                        g_stepping_now.store(true, std::memory_order_release);
+                        break;
+                    }
+                    plat::sleep_ns(8'000'000);
+                }
+#if NX_NCE
+                nce::sync_tick_offset();
+#endif
+            }
+        } else {
+            g_stepping_now.store(false, std::memory_order_release);
+        }
+        const uint64_t late = pace_present(w->interval, was_paused);
         const int mode = frameskip_mode();
-        g_skip_next = mode == 2 ? !skipped : mode == 1 && !skipped && late > display_period_ns() / 8;
+        if (plat::game_speed_pct() < 100 || was_paused || plat::frame_paused() || mode == 0) {
+            g_skip_next = false;
+        } else {
+            g_skip_next = mode == 2 ? !skipped : mode == 1 && !skipped && late > display_period_ns() / 8;
+        }
     }
     work_from = plat::monotonic_ns();
     uint64_t n = ++g_presents;

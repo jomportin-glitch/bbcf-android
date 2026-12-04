@@ -61,10 +61,74 @@ const uint32_t kVertex[] = {
     0x0000002d, 0x0000002b, 0x000100fd, 0x00010038,
 };
 
-// The picture and the touch controls: tools/shaders/present/present.frag (+ overlay.glsl), kFragment.
+// The picture and the touch controls: tools/shaders/present/present.frag + overlay.vert/frag.
 #include "nvn_present_spirv.inc"
 
-constexpr size_t kOverlayMax = 32;  // Overlay.shape[32] in tools/shaders/present/overlay.glsl
+constexpr size_t kOverlayMax = 32;  // Overlay.shapes[32] in tools/shaders/present/overlay.vert
+
+struct OverlayShapeGpu {
+    float geom[4];     // x, y, radius, alpha
+    uint32_t glyphs[4];  // g1_lo30, g2_lo30, g1_r6 | (g2_r6<<5) | (has_g1<<10) | (has_g2<<11), 0
+};
+
+// 44 5x7 glyphs matching plat::Glyph in touch_layout.h (0 none, 1..14 controls, 15..24 digits 0..9, 25..43 remaining A-Z).
+constexpr uint8_t kOverlayFont[44][7] = {
+    {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},  // 0: none
+    {0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11},  // 1: A
+    {0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E},  // 2: B
+    {0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11},  // 3: X
+    {0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04},  // 4: Y
+    {0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F},  // 5: L
+    {0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11},  // 6: R
+    {0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F},  // 7: Z
+    {0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00},  // 8: +
+    {0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00},  // 9: -
+    {0x00, 0x00, 0x04, 0x0E, 0x1F, 0x00, 0x00},  // 10: Up
+    {0x00, 0x00, 0x1F, 0x0E, 0x04, 0x00, 0x00},  // 11: Down
+    {0x00, 0x02, 0x06, 0x0E, 0x06, 0x02, 0x00},  // 12: Left
+    {0x00, 0x08, 0x0C, 0x0E, 0x0C, 0x08, 0x00},  // 13: Right
+    {0x1E, 0x01, 0x01, 0x0E, 0x01, 0x01, 0x1E},  // 14: 3
+    {0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E},  // 15: 0
+    {0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E},  // 16: 1
+    {0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F},  // 17: 2
+    {0x1F, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0E},  // 18: 3
+    {0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02},  // 19: 4
+    {0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E},  // 20: 5
+    {0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E},  // 21: 6
+    {0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08},  // 22: 7
+    {0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E},  // 23: 8
+    {0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C},  // 24: 9
+    {0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E},  // 25: C
+    {0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C},  // 26: D
+    {0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F},  // 27: E
+    {0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10},  // 28: F
+    {0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F},  // 29: G
+    {0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11},  // 30: H
+    {0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E},  // 31: I
+    {0x07, 0x02, 0x02, 0x02, 0x12, 0x12, 0x0C},  // 32: J
+    {0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11},  // 33: K
+    {0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11},  // 34: M
+    {0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11},  // 35: N
+    {0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E},  // 36: O
+    {0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10},  // 37: P
+    {0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D},  // 38: Q
+    {0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E},  // 39: S
+    {0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04},  // 40: T
+    {0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E},  // 41: U
+    {0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04},  // 42: V
+    {0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11},  // 43: W
+};
+
+uint32_t pack_glyph_lo30(uint32_t g) {
+    if (g == 0 || g >= std::size(kOverlayFont)) return 0;
+    uint32_t v = 0;
+    for (uint32_t r = 0; r < 6; r++) v |= uint32_t(kOverlayFont[g][r] & 31u) << (r * 5u);
+    return v;
+}
+
+uint32_t pack_glyph_hi5(uint32_t g) {
+    return (g > 0 && g < std::size(kOverlayFont)) ? uint32_t(kOverlayFont[g][6] & 31u) : 0;
+}
 
 struct Push {
     float rot[4], off[4], box[4], crop[4];
@@ -78,6 +142,7 @@ struct Pass {
     VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
     VkPipelineLayout layout = VK_NULL_HANDLE;
     VkPipeline pipeline = VK_NULL_HANDLE;
+    VkPipeline overlay_pipeline = VK_NULL_HANDLE;
     VkSampler sampler = VK_NULL_HANDLE;
     std::vector<VkImageView> views;
     std::vector<VkFramebuffer> framebuffers;
@@ -94,6 +159,17 @@ struct Pass {
     VkFramebuffer inter_fb = VK_NULL_HANDLE;
     uint32_t inter_w = 0, inter_h = 0;
     bool fsr_logged = false;
+    // Visual frame-history ring buffer (dynamically sized via NX_REWIND_BUFFER: 90/180/300 @ 512x288, 600 @ 384x216).
+    VkDeviceMemory hist_mem = VK_NULL_HANDLE;
+    std::vector<GpuImage> hist_imgs;
+    int hist_cap = 0;
+    uint32_t hist_w = 0, hist_h = 0;
+    int hist_head = 0;
+    int hist_count = 0;
+    int hist_failed_cap = 0;
+    float last_box[4] = {0.0f, 0.0f, 1.0f, 1.0f};
+    uint32_t last_src_w = 1280, last_src_h = 720;
+    int32_t last_crop[4] = {0, 0, 1280, 720};
 } g;
 
 bool fsr_on() {
@@ -169,10 +245,11 @@ void destroy_targets() {
     g.inter_memory = VK_NULL_HANDLE, g.inter_w = g.inter_h = 0;
 }
 
-// A full-target triangle drawn with the fragment shader `code` in render pass `pass` (g.layout).
-bool build_pipeline(VkRenderPass pass, const uint32_t* code, size_t bytes, VkPipeline* out) {
+// A triangle/quad pipeline drawn with vertex shader `vs_code` and fragment shader `fs_code` in render pass `pass` (g.layout).
+bool build_pipeline(VkRenderPass pass, const uint32_t* vs_code, size_t vs_bytes, const uint32_t* fs_code,
+                    size_t fs_bytes, bool premul_blend, VkPipeline* out) {
     VkDevice d = vk_device();
-    VkShaderModule vs = module(kVertex, sizeof kVertex), fs = module(code, bytes);
+    VkShaderModule vs = module(vs_code, vs_bytes), fs = module(fs_code, fs_bytes);
     VkPipelineShaderStageCreateInfo stages[2] = {{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO},
                                                  {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}};
     stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT, stages[0].module = vs, stages[0].pName = "main";
@@ -188,6 +265,15 @@ bool build_pipeline(VkRenderPass pass, const uint32_t* code, size_t bytes, VkPip
     ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
     VkPipelineColorBlendAttachmentState blend{};
     blend.colorWriteMask = 0xF;
+    if (premul_blend) {
+        blend.blendEnable = VK_TRUE;
+        blend.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
+        blend.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        blend.colorBlendOp = VK_BLEND_OP_ADD;
+        blend.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+        blend.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        blend.alphaBlendOp = VK_BLEND_OP_ADD;
+    }
     VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
     cb.attachmentCount = 1, cb.pAttachments = &blend;
     VkDynamicState dyn[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
@@ -202,6 +288,10 @@ bool build_pipeline(VkRenderPass pass, const uint32_t* code, size_t bytes, VkPip
     p_vkDestroyShaderModule(d, vs, nullptr);
     p_vkDestroyShaderModule(d, fs, nullptr);
     return r == VK_SUCCESS;
+}
+
+bool build_pipeline(VkRenderPass pass, const uint32_t* code, size_t bytes, VkPipeline* out) {
+    return build_pipeline(pass, kVertex, sizeof kVertex, code, bytes, false, out);
 }
 
 // FSR's render pass (RGBA16F, left readable by the main pass) and the two pipelines.
@@ -273,20 +363,22 @@ bool make_pipeline(VkFormat format) {
     if (p_vkCreateSampler(d, &si, nullptr, &g.sampler) != VK_SUCCESS) return false;
     VkDescriptorSetLayoutBinding b[2] = {
         {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, &g.sampler},
-        {1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
+        {1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
     VkDescriptorSetLayoutCreateInfo dli{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
     dli.bindingCount = 2, dli.pBindings = b;
     if (p_vkCreateDescriptorSetLayout(d, &dli, nullptr, &g.set_layout) != VK_SUCCESS) return false;
-    VkPushConstantRange push{VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(Push)};
+    VkPushConstantRange push{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(Push)};
     VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     pli.setLayoutCount = 1, pli.pSetLayouts = &g.set_layout;
     pli.pushConstantRangeCount = 1, pli.pPushConstantRanges = &push;
     if (p_vkCreatePipelineLayout(d, &pli, nullptr, &g.layout) != VK_SUCCESS) return false;
 
-    VkResult ok = build_pipeline(g.render_pass, kFragment, sizeof kFragment, &g.pipeline) ? VK_SUCCESS : VK_ERROR_UNKNOWN;
-    if (ok == VK_SUCCESS && fsr_on() && !make_fsr()) log("nvn/vk: FSR unavailable: plain scaling");
+    bool ok = build_pipeline(g.render_pass, kFragment, sizeof kFragment, &g.pipeline) &&
+              build_pipeline(g.render_pass, kOverlayVertex, sizeof kOverlayVertex, kOverlayFragment,
+                             sizeof kOverlayFragment, true, &g.overlay_pipeline);
+    if (ok && fsr_on() && !make_fsr()) log("nvn/vk: FSR unavailable: plain scaling");
     g.format = format;
-    return ok == VK_SUCCESS;
+    return ok;
 }
 
 }  // namespace
@@ -313,8 +405,9 @@ bool present_pass_targets(VkFormat format, const std::vector<VkImage>& images, V
     if (g.format != format && g.pipeline) {  // a new swapchain format: a new render pass and pipeline
         VkDevice d = vk_device();
         p_vkDestroyPipeline(d, g.pipeline, nullptr);
+        if (g.overlay_pipeline) p_vkDestroyPipeline(d, g.overlay_pipeline, nullptr);
         p_vkDestroyRenderPass(d, g.render_pass, nullptr);
-        g.pipeline = VK_NULL_HANDLE, g.render_pass = VK_NULL_HANDLE;
+        g.pipeline = g.overlay_pipeline = VK_NULL_HANDLE, g.render_pass = VK_NULL_HANDLE;
         if (g.easu) p_vkDestroyPipeline(d, g.easu, nullptr);
         if (g.rcas) p_vkDestroyPipeline(d, g.rcas, nullptr);
         if (g.easu_pass) p_vkDestroyRenderPass(d, g.easu_pass, nullptr);
@@ -344,7 +437,8 @@ bool present_pass_targets(VkFormat format, const std::vector<VkImage>& images, V
     return true;
 }
 
-bool present_pass_record(VkCommandBuffer cb, GpuImage& src, const int32_t* crop, uint32_t index) {
+bool present_pass_record(VkCommandBuffer cb, GpuImage& src, const int32_t* crop, uint32_t index,
+                         bool is_paused_redraw, bool src_upright) {
     if (!g.pipeline || index >= g.framebuffers.size() || !src.view || src.levels != 1 || src.layers != 1 ||
         src.view_type != VK_IMAGE_VIEW_TYPE_2D || !(src.aspect & VK_IMAGE_ASPECT_COLOR_BIT))
         return false;
@@ -353,10 +447,11 @@ bool present_pass_record(VkCommandBuffer cb, GpuImage& src, const int32_t* crop,
     // the slot is retired): nothing a frame still in flight reads is written. Per swapchain image they were not safe
     // (MAILBOX can hand an image back before the frame that last drew into it finished; review of DEBUG-2.md #88).
     VkDescriptorSet set = descriptor_set(g.set_layout);
-    Upload ubo = upload_alloc(sizeof(float) * 4 * kOverlayMax, 256);
-    std::memset(ubo.ptr, 0, sizeof(float) * 4 * kOverlayMax);
+    constexpr size_t kOverlayBytes = sizeof(OverlayShapeGpu) * kOverlayMax;
+    Upload ubo = upload_alloc(kOverlayBytes, 256);
+    std::memset(ubo.ptr, 0, kOverlayBytes);
     VkDescriptorImageInfo ii{g.sampler, src.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-    VkDescriptorBufferInfo bi{ubo.buffer, ubo.offset, sizeof(float) * 4 * kOverlayMax};
+    VkDescriptorBufferInfo bi{ubo.buffer, ubo.offset, kOverlayBytes};
     VkWriteDescriptorSet w[2] = {{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}};
     w[0].dstSet = set, w[0].descriptorCount = 1, w[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     w[0].pImageInfo = &ii;
@@ -365,12 +460,20 @@ bool present_pass_record(VkCommandBuffer cb, GpuImage& src, const int32_t* crop,
     p_vkUpdateDescriptorSets(vk_device(), 2, w, 0, nullptr);
 
     Push p{};
-    // Host uv -> upright uv, undoing the clockwise turn the display applies (as vk_present.cpp).
+    // Host uv -> upright uv, undoing the clockwise turn the display applies (as vk_present.cpp),
+    // optionally composed with Instant Replay camera rotation (0/90/180/270 deg CW).
     static const float kRot[4][6] = {{1, 0, 0, 1, 0, 0}, {0, -1, 1, 0, 0, 1}, {-1, 0, 0, -1, 1, 1}, {0, 1, -1, 0, 1, 0}};
-    int r = g.transform == VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR    ? 1
-            : g.transform == VK_SURFACE_TRANSFORM_ROTATE_180_BIT_KHR ? 2
-            : g.transform == VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR ? 3
-                                                                     : 0;
+    int r_disp = g.transform == VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR    ? 1
+                 : g.transform == VK_SURFACE_TRANSFORM_ROTATE_180_BIT_KHR ? 2
+                 : g.transform == VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR ? 3
+                                                                          : 0;
+    float replay_zoom = 1.0f, replay_cx = 0.5f, replay_cy = 0.5f;
+    int replay_rot = 0;
+    const bool replay_on = plat::instant_replay_active();
+    if (replay_on) {
+        plat::instant_replay_camera(replay_zoom, replay_cx, replay_cy, &replay_rot);
+    }
+    int r = (r_disp + replay_rot) & 3;
     std::memcpy(p.rot, kRot[r], 4 * sizeof(float));
     p.off[0] = kRot[r][4], p.off[1] = kRot[r][5];
     // The part of the texture shown (nvnWindowSetCrop), fit into the upright target keeping its aspect.
@@ -380,13 +483,9 @@ bool present_pass_record(VkCommandBuffer cb, GpuImage& src, const int32_t* crop,
         cx = float(crop[0]), cy = float(crop[1]), cw = float(crop[2]), ch = float(crop[3]);
     bool sideways = r == 1 || r == 3;
     float tw = float(sideways ? g.extent.height : g.extent.width), th = float(sideways ? g.extent.width : g.extent.height);
-    // NX_STRETCH (the launcher's "Pantalla completa"): 0 keeps the picture's aspect with bars on a wider (or taller)
-    // screen; 1 stretches it over the whole screen; 2 fills the screen keeping the aspect, cutting what overflows
-    // (on a 20:9 phone, a band at the top and bottom of a 16:9 picture).
-    static const int fill = [] {
-        const char* e = std::getenv("NX_STRETCH");
-        return e ? std::atoi(e) : 0;
-    }();
+    // NX_STRETCH (the launcher's "Pantalla completa", live-reloadable): 0 keeps the picture's aspect with bars;
+    // 1 stretches it over the whole screen; 2 fills the screen keeping the aspect, cutting what overflows.
+    const int fill = replay_on ? 0 : plat::present_stretch_mode();
     if (fill == 2) {
         const float over = std::max(tw / cw, th / ch);
         const float fx = std::min(1.0f, tw / (cw * over)), fy = std::min(1.0f, th / (ch * over));
@@ -394,38 +493,75 @@ bool present_pass_record(VkCommandBuffer cb, GpuImage& src, const int32_t* crop,
     }
     p.crop[0] = cx / float(src.width), p.crop[1] = cy / float(src.height);
     p.crop[2] = cw / float(src.width), p.crop[3] = ch / float(src.height);
-    if (origin_lower_left())  // row 0 is the bottom of the picture (and the crop's y counts from it): read upwards
+    if (origin_lower_left() && !src_upright)  // row 0 is the bottom of the picture (and the crop's y counts from it): read upwards
         p.crop[1] = (cy + ch) / float(src.height), p.crop[3] = -ch / float(src.height);
-    float scale = std::min(tw / cw, th / ch), bw = fill ? 1 : cw * scale / tw, bh = fill ? 1 : ch * scale / th;
+    float base_scale = std::min(tw / cw, th / ch);
+    float bw = fill ? 1.0f : (cw * base_scale / tw);
+    float bh = fill ? 1.0f : (ch * base_scale / th);
+
+    // Apply Instant Replay smooth 2D camera zoom (1.0x..5.0x) and panning with square-pixel portrait/wide expansion!
+    if (replay_on && replay_zoom > 1.001f) {
+        const float mag_w = cw * base_scale * replay_zoom;
+        const float mag_h = ch * base_scale * replay_zoom;
+        bw = std::min(1.0f, mag_w / tw);
+        bh = std::min(1.0f, mag_h / th);
+        const float vw = std::min(1.0f, (bw * tw) / mag_w);
+        const float vh = std::min(1.0f, (bh * th) / mag_h);
+        const float clamped_x = std::clamp(replay_cx, 0.5f * vw, 1.0f - 0.5f * vw);
+        const float clamped_y = std::clamp(replay_cy, 0.5f * vh, 1.0f - 0.5f * vh);
+        const float u0 = clamped_x - 0.5f * vw;
+        const float v0 = clamped_y - 0.5f * vh;
+        p.crop[0] += p.crop[2] * u0;
+        p.crop[1] += p.crop[3] * v0;
+        p.crop[2] *= vw;
+        p.crop[3] *= vh;
+    }
     p.box[0] = (1 - bw) / 2, p.box[1] = (1 - bh) / 2, p.box[2] = bw, p.box[3] = bh;
+    std::memcpy(g.last_box, p.box, sizeof g.last_box);
+    g.last_src_w = src.width;
+    g.last_src_h = src.height;
+    g.last_crop[0] = int32_t(cx);
+    g.last_crop[1] = int32_t(cy);
+    g.last_crop[2] = int32_t(cw);
+    g.last_crop[3] = int32_t(ch);
     // The touch controls (platform_android_input.cpp), in upright uv; none elsewhere.
     plat::OverlayShape shapes[kOverlayMax];
     size_t count = plat::touch_overlay(shapes, kOverlayMax);
-    // NX_SHOW_FPS=1 (the launcher's FPS counter, off by default): presents over the last second, top left.
-    static const bool show_fps = [] {
-        const char* e = std::getenv("NX_SHOW_FPS");
-        return e && e[0] == '1';
-    }();
-    if (show_fps && count < kOverlayMax) {
+    // NX_SHOW_FPS=1 (live-reloadable): presents over the last second, top left.
+    if (plat::show_fps_enabled() && count < kOverlayMax) {
         static uint64_t t0 = plat::monotonic_ns(), frames = 0;
         static uint32_t fps = 0;
         uint64_t now = plat::monotonic_ns();
-        frames++;
-        if (now - t0 >= 1'000'000'000ull) fps = uint32_t((frames * 1'000'000'000ull + (now - t0) / 2) / (now - t0)), frames = 0, t0 = now;
+        if (!is_paused_redraw) {
+            frames++;
+            if (now - t0 >= 1'000'000'000ull)
+                fps = uint32_t((frames * 1'000'000'000ull + (now - t0) / 2) / (now - t0)), frames = 0, t0 = now;
+        }
         uint32_t v = std::min<uint32_t>(fps, 99);
-        uint32_t label = (plat::kGlyphDigit0 + v / 10) | (plat::kGlyphDigit0 + v % 10) << 5;
+        uint32_t label = plat::touch_label(plat::Glyph(plat::kGlyphDigit0 + v / 10), plat::Glyph(plat::kGlyphDigit0 + v % 10));
         shapes[count++] = {0.20f, 0.05f, 0.035f, 0.0f, label};
     }
-    auto* dst = reinterpret_cast<float*>(ubo.ptr);
-    for (size_t k = 0; k < count; k++)
-        dst[4 * k] = shapes[k].x, dst[4 * k + 1] = shapes[k].y, dst[4 * k + 2] = shapes[k].r,
-        dst[4 * k + 3] = std::clamp(shapes[k].alpha, 0.0f, 1.0f) + 4.0f * float(shapes[k].label);  // overlay.glsl
+    auto* dst = reinterpret_cast<OverlayShapeGpu*>(ubo.ptr);
+    for (size_t k = 0; k < count; k++) {
+        uint32_t g1 = shapes[k].label & plat::kGlyphMask;
+        uint32_t g2 = (shapes[k].label >> plat::kGlyphShift) & plat::kGlyphMask;
+        dst[k].geom[0] = shapes[k].x;
+        dst[k].geom[1] = shapes[k].y;
+        dst[k].geom[2] = shapes[k].r;
+        dst[k].geom[3] = std::clamp(shapes[k].alpha, 0.0f, 1.0f);
+        dst[k].glyphs[0] = pack_glyph_lo30(g1);
+        dst[k].glyphs[1] = pack_glyph_lo30(g2);
+        dst[k].glyphs[2] = pack_glyph_hi5(g1) | (pack_glyph_hi5(g2) << 5u) | ((g1 != 0u) ? 1024u : 0u) |
+                           ((g2 != 0u) ? 2048u : 0u);
+        dst[k].glyphs[3] = 0;
+    }
     p.off[2] = float(count), p.off[3] = tw / th;
 
     // FSR 1: upscale the shown part into `inter` (the picture's size on the target), then sharpen it in the main pass.
     uint32_t out_w = uint32_t(bw * tw + 0.5f), out_h = uint32_t(bh * th + 0.5f);
     VkDescriptorSet rcas_set = VK_NULL_HANDLE;
-    if (g.easu && g.rcas && r == 0 && out_w > cw * 1.01f && out_h > ch * 1.01f && fsr_inter(out_w, out_h)) {
+    constexpr VkShaderStageFlags kPushStages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+    if (replay_zoom <= 1.001f && g.easu && g.rcas && r == 0 && out_w > cw * 1.01f && out_h > ch * 1.01f && fsr_inter(out_w, out_h)) {
         if (!g.fsr_logged)
             log("nvn/vk: FSR 1: %.0fx%.0f -> %ux%u (sharpness %.2f stops)", cw, ch, out_w, out_h, fsr_sharpness()),
                 g.fsr_logged = true;
@@ -442,7 +578,7 @@ bool present_pass_record(VkCommandBuffer cb, GpuImage& src, const int32_t* crop,
         p_vkCmdSetScissor(cb, 0, 1, &es);
         p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g.easu);
         p_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g.layout, 0, 1, &set, 0, nullptr);
-        p_vkCmdPushConstants(cb, g.layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof e, &e);
+        p_vkCmdPushConstants(cb, g.layout, kPushStages, 0, sizeof e, &e);
         p_vkCmdDraw(cb, 3, 1, 0, 0);
         p_vkCmdEndRenderPass(cb);
         rcas_set = descriptor_set(g.set_layout);
@@ -464,8 +600,12 @@ bool present_pass_record(VkCommandBuffer cb, GpuImage& src, const int32_t* crop,
     p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, rcas_set ? g.rcas : g.pipeline);
     VkDescriptorSet main_set = rcas_set ? rcas_set : set;
     p_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g.layout, 0, 1, &main_set, 0, nullptr);
-    p_vkCmdPushConstants(cb, g.layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof p, &p);
+    p_vkCmdPushConstants(cb, g.layout, kPushStages, 0, sizeof p, &p);
     p_vkCmdDraw(cb, 3, 1, 0, 0);
+    if (count > 0 && g.overlay_pipeline) {
+        p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g.overlay_pipeline);
+        p_vkCmdDraw(cb, 6, uint32_t(count), 0, 0);
+    }
     p_vkCmdEndRenderPass(cb);
     return true;
 }
@@ -504,6 +644,149 @@ GpuImage* present_pass_test_target() {
     }
     log("nvn/vk: present test: %ux%u, turned %u degrees", w, h, deg);
     return &img;
+}
+
+void present_get_last_transform(float out_box[4], uint32_t& src_w, uint32_t& src_h, int32_t out_crop[4]) {
+    if (out_box) std::memcpy(out_box, g.last_box, sizeof g.last_box);
+    src_w = g.last_src_w;
+    src_h = g.last_src_h;
+    if (out_crop) std::memcpy(out_crop, g.last_crop, sizeof g.last_crop);
+}
+
+int present_history_capacity() { return g.hist_mem ? g.hist_cap : 0; }
+
+static void destroy_history() {
+    VkDevice d = vk_device();
+    for (auto& img : g.hist_imgs) {
+        if (img.view) p_vkDestroyImageView(d, img.view, nullptr);
+        if (img.image) p_vkDestroyImage(d, img.image, nullptr);
+    }
+    g.hist_imgs.clear();
+    if (g.hist_mem) p_vkFreeMemory(d, g.hist_mem, nullptr);
+    g.hist_mem = VK_NULL_HANDLE;
+    g.hist_cap = 0;
+    g.hist_w = 0;
+    g.hist_h = 0;
+    g.hist_head = 0;
+    g.hist_count = 0;
+    plat::set_frame_history_count(0);
+    plat::reset_frame_rewind();
+}
+
+void present_history_sync(int want_frames) {
+    if (want_frames <= 0) {
+        if (g.hist_mem) destroy_history();
+        g.hist_failed_cap = 0;
+        return;
+    }
+    if (g.hist_mem && g.hist_cap == want_frames) return;
+    if (!g.hist_mem && g.hist_failed_cap == want_frames) return;
+    if (g.hist_mem) destroy_history();
+    VkDevice d = vk_device();
+    if (!d) return;
+
+    // 600 frames (10s) uses 384x216 (~199 MB); <= 300 frames (1.5s..5s) uses 512x288 (~53..177 MB).
+    const uint32_t w = (want_frames > 360) ? 384u : 512u;
+    const uint32_t h = (want_frames > 360) ? 216u : 288u;
+
+    VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ci.imageType = VK_IMAGE_TYPE_2D;
+    ci.format = VK_FORMAT_R8G8B8A8_UNORM;
+    ci.extent = {w, h, 1};
+    ci.mipLevels = 1;
+    ci.arrayLayers = 1;
+    ci.samples = VK_SAMPLE_COUNT_1_BIT;
+    ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ci.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+
+    g.hist_imgs.assign(size_t(want_frames), GpuImage{});
+    VkMemoryRequirements req{};
+    for (int i = 0; i < want_frames; i++) {
+        if (p_vkCreateImage(d, &ci, nullptr, &g.hist_imgs[size_t(i)].image) != VK_SUCCESS) {
+            destroy_history();
+            g.hist_failed_cap = want_frames;
+            return;
+        }
+        if (i == 0) p_vkGetImageMemoryRequirements(d, g.hist_imgs[0].image, &req);
+    }
+    const uint64_t align = std::max<uint64_t>(req.alignment, 4096);
+    const uint64_t stride = (req.size + align - 1) & ~(align - 1);
+    VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    ai.allocationSize = stride * uint64_t(want_frames);
+    ai.memoryTypeIndex = memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (p_vkAllocateMemory(d, &ai, nullptr, &g.hist_mem) != VK_SUCCESS) {
+        destroy_history();
+        g.hist_failed_cap = want_frames;
+        log("nvn/vk: frame history allocation failed (%d frames, %.1f MB)", want_frames,
+            double(ai.allocationSize) / (1024.0 * 1024.0));
+        return;
+    }
+    for (int i = 0; i < want_frames; i++) {
+        GpuImage& img = g.hist_imgs[size_t(i)];
+        if (p_vkBindImageMemory(d, img.image, g.hist_mem, stride * uint64_t(i)) != VK_SUCCESS) {
+            destroy_history();
+            g.hist_failed_cap = want_frames;
+            return;
+        }
+        VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        vi.image = img.image;
+        vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vi.format = ci.format;
+        vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        if (p_vkCreateImageView(d, &vi, nullptr, &img.view) != VK_SUCCESS) {
+            destroy_history();
+            g.hist_failed_cap = want_frames;
+            return;
+        }
+        img.format = ci.format;
+        img.width = w;
+        img.height = h;
+        img.levels = 1;
+        img.layers = 1;
+        img.view_type = VK_IMAGE_VIEW_TYPE_2D;
+        img.aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+        img.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    }
+    g.hist_cap = want_frames;
+    g.hist_w = w;
+    g.hist_h = h;
+    g.hist_head = 0;
+    g.hist_count = 0;
+    g.hist_failed_cap = 0;
+    plat::set_frame_history_count(0);
+    log("nvn/vk: frame history ring allocated (%d frames @ %ux%u, %.1f MB)", want_frames, w, h,
+        double(ai.allocationSize) / (1024.0 * 1024.0));
+}
+
+void present_history_capture(VkCommandBuffer cb, GpuImage& src, const int32_t* crop) {
+    if (!g.hist_mem || g.hist_cap <= 0 || !src.image || !src.width || !src.height) return;
+    transition(cb, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    GpuImage& dst = g.hist_imgs[size_t(g.hist_head)];
+    transition(cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    int32_t cx = 0, cy = 0, cw = int32_t(src.width), ch = int32_t(src.height);
+    if (crop && crop[2] > 0 && crop[3] > 0 && crop[0] + crop[2] <= int32_t(src.width) &&
+        crop[1] + crop[3] <= int32_t(src.height)) {
+        cx = crop[0], cy = crop[1], cw = crop[2], ch = crop[3];
+    }
+    VkImageBlit blit{};
+    blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    blit.srcOffsets[0] = {cx, cy, 0};
+    blit.srcOffsets[1] = {cx + cw, cy + ch, 1};
+    blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    blit.dstOffsets[0] = {0, 0, 0};
+    blit.dstOffsets[1] = {int32_t(g.hist_w), int32_t(g.hist_h), 1};
+    p_vkCmdBlitImage(cb, src.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst.image,
+                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
+    transition(cb, dst, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    g.hist_head = (g.hist_head + 1) % g.hist_cap;
+    if (g.hist_count < g.hist_cap) g.hist_count++;
+    plat::set_frame_history_count(g.hist_count);
+}
+
+GpuImage* present_history_image(int rewind_offset) {
+    if (!g.hist_mem || g.hist_cap <= 0 || rewind_offset <= 0 || rewind_offset >= g.hist_count) return nullptr;
+    int idx = (g.hist_head - 1 - rewind_offset + g.hist_cap * 2) % g.hist_cap;
+    return &g.hist_imgs[size_t(idx)];
 }
 
 }  // namespace nx::nvn

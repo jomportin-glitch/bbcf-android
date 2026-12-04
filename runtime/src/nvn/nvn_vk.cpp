@@ -19,8 +19,10 @@
 #include <tuple>
 #include <vector>
 
+#include "nvn_replay_studio.h"
 #include "nvn_vk.h"
 #include "platform.h"
+#include "touch_layout.h"
 
 #include <nx/game.h>
 
@@ -696,7 +698,7 @@ void present_headless(uint64_t texture) {
     debug_dump_textures(presents);
 }
 
-void gpu_present(uint64_t texture, const int32_t* crop) {
+void gpu_present(uint64_t texture, const int32_t* crop, bool is_paused_redraw) {
     plat::perf_hint_thread();  // the thread that presents takes part in the frame (perf_hint.cpp)
     std::lock_guard lk(g_gpu);
     PresentTimer timer;
@@ -715,18 +717,37 @@ void gpu_present(uint64_t texture, const int32_t* crop) {
         if (!make_surface()) return;
     }
     if (!g_swapchain && !make_swapchain()) return;
+    const int want_hist = plat::rewind_buffer_frames();
+    const int want_qual = plat::rewind_buffer_quality();
+    const int cur_hist = studio_history_capacity();
+    const int cur_qual = studio_history_quality();
+    if (!is_paused_redraw && (want_hist != cur_hist || (want_hist > 0 && want_qual != cur_qual))) {
+        if (cur_hist > 0) {
+            if (async_gpu()) frame_wait_all();
+            p_vkDeviceWaitIdle(g_device);
+        }
+        studio_history_sync(want_hist, want_qual);
+    }
+    GpuImage* src = image_of(texture);
+    if (is_paused_redraw && src) {
+        studio_service_live_capture(VK_NULL_HANDLE, *src, crop);
+    }
     uint32_t index = 0;
     VkSemaphore acquired = async_gpu() ? frame_acquire_semaphore() : g_acquired;
     VkResult r = p_vkAcquireNextImageKHR(g_device, g_swapchain, UINT64_MAX, acquired, VK_NULL_HANDLE, &index);
     if (r == VK_ERROR_OUT_OF_DATE_KHR) {
         make_swapchain();
+        if (is_paused_redraw) plat::request_paused_redraw();
         return;
     }
-    if (!check(r, "vkAcquireNextImageKHR") || !begin()) return;
-    GpuImage* src = image_of(texture);
+    if (!check(r, "vkAcquireNextImageKHR") || !begin()) {
+        if (is_paused_redraw) plat::request_paused_redraw();
+        return;
+    }
     GpuImage dst;
     dst.image = g_sc_images[index];
     dst.format = g_sc_format;
+    static uint64_t presents = 0;
     if (src) {
         if (src->layout == VK_IMAGE_LAYOUT_UNDEFINED) {  // never rendered: dark grey, to tell it from a failure
             transition(g_cb, *src, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
@@ -734,39 +755,71 @@ void gpu_present(uint64_t texture, const int32_t* crop) {
             VkImageSubresourceRange rr{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
             p_vkCmdClearColorImage(g_cb, src->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &v, 1, &rr);
         }
+        if (!is_paused_redraw) {
+            studio_present_capture(g_cb, *src, crop, g_frame.load(std::memory_order_relaxed), presents + 1,
+                                   plat::monotonic_ns(), false);
+        }
     }
-    bool drawn = src && present_pass_record(g_cb, *src, crop, index);  // nvn_present.cpp: leaves dst PRESENT_SRC
-    if (src && !drawn) transition(g_cb, *src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    GpuImage* show = src;
+    const int32_t* show_crop = crop;
+    bool show_upright = false;
+    if (is_paused_redraw) {
+        if (plat::instant_replay_active()) {
+            int off = plat::instant_replay_history_offset();
+            if (GpuImage* h = studio_present_rewind_image_exact(g_cb, off)) {
+                show = h;
+                show_crop = nullptr;
+                show_upright = true;
+            }
+        } else {
+            int off = plat::frame_rewind_offset();
+            if (off > 0) {
+                if (GpuImage* h = studio_present_rewind_image(g_cb, off)) {
+                    show = h;
+                    show_crop = nullptr;
+                    show_upright = true;
+                }
+            }
+        }
+    }
+    bool drawn = show && present_pass_record(g_cb, *show, show_crop, index, is_paused_redraw, show_upright);  // nvn_present.cpp: leaves dst PRESENT_SRC
+    if (show && !drawn) transition(g_cb, *show, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     if (!drawn) transition(g_cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-    if (src && !drawn) {
+    if (show && !drawn) {
         VkImageBlit blit{};
         blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        blit.srcOffsets[1] = {int32_t(src->width), int32_t(src->height), 1};
-        if (crop && crop[2] > 0 && crop[3] > 0 && crop[0] + crop[2] <= int32_t(src->width) &&
-            crop[1] + crop[3] <= int32_t(src->height))  // nvnWindowSetCrop
-            blit.srcOffsets[0] = {crop[0], crop[1], 0}, blit.srcOffsets[1] = {crop[0] + crop[2], crop[1] + crop[3], 1};
-        if (origin_lower_left()) std::swap(blit.srcOffsets[0].y, blit.srcOffsets[1].y);  // bottom row first
+        blit.srcOffsets[1] = {int32_t(show->width), int32_t(show->height), 1};
+        if (show_crop && show_crop[2] > 0 && show_crop[3] > 0 && show_crop[0] + show_crop[2] <= int32_t(show->width) &&
+            show_crop[1] + show_crop[3] <= int32_t(show->height))  // nvnWindowSetCrop
+            blit.srcOffsets[0] = {show_crop[0], show_crop[1], 0}, blit.srcOffsets[1] = {show_crop[0] + show_crop[2], show_crop[1] + show_crop[3], 1};
+        if (origin_lower_left() && !show_upright) std::swap(blit.srcOffsets[0].y, blit.srcOffsets[1].y);  // bottom row first
         blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         blit.dstOffsets[1] = {int32_t(g_sc_extent.width), int32_t(g_sc_extent.height), 1};
-        p_vkCmdBlitImage(g_cb, src->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst.image,
+        p_vkCmdBlitImage(g_cb, show->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst.image,
                          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
     }
     if (!drawn) transition(g_cb, dst, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
-    static uint64_t presents = 0;
-    presents++;
-    if (presents % (presents < 300 ? 60 : 300) == 0) draw_log_stats();
-    if (presents % 60 == 0) log_timing(60), gpu_profile_log(60);
-    if (presents % 300 == 0) zero_draws_log();
-    frame_sig_flush(presents);
-    const bool due = frame_dump_due(presents);
+    if (!is_paused_redraw) {
+        presents++;
+        if (presents % (presents < 300 ? 60 : 300) == 0) draw_log_stats();
+        if (presents % 60 == 0) log_timing(60), gpu_profile_log(60);
+        if (presents % 300 == 0) zero_draws_log();
+        frame_sig_flush(presents);
+    }
+    const bool due = !is_paused_redraw && frame_dump_due(presents);
     bool dump = src && due;
     if (dump) transition(g_cb, *src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);  // the present pass left it sampled
     dump = dump && frame_dump_record(g_cb, *src);
     VkSemaphore rendered = async_gpu() ? frame_rendered_semaphore(index) : g_rendered;
+    const uint64_t prev_submitted = async_gpu() ? frame_submitted() : 0;
     if (async_gpu())  // the blit's fence is not waited for (vkQueuePresentKHR waits on `rendered`); a dumped frame is
         frame_submit(acquired, rendered, {}, dump);
     else
         end_and_wait(acquired, rendered);
+    if (!is_paused_redraw) {
+        const uint64_t cur_submitted = async_gpu() ? frame_submitted() : 0;
+        studio_present_submitted(async_gpu() ? (cur_submitted != prev_submitted ? cur_submitted : 0) : 0);
+    }
     if (dump) frame_dump_write(*src, presents);
     if (due) debug_dump_textures(presents);
     VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
@@ -786,7 +839,10 @@ void gpu_present(uint64_t texture, const int32_t* crop) {
         remake = caps.currentExtent.width != g_sc_current.width || caps.currentExtent.height != g_sc_current.height ||
                  (present_pass_wanted() && !present_pass_failed() && caps.currentTransform != g_sc_transform);
     }
-    if (remake) make_swapchain();
+    if (remake) {
+        make_swapchain();
+        if (is_paused_redraw) plat::request_paused_redraw();
+    }
 }
 
 }  // namespace nx::nvn

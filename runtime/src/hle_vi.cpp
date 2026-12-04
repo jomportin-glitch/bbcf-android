@@ -1,6 +1,7 @@
 // nn::vi (display/layers) and nv:: (graphics driver setup) at the API level. The layer is the platform's window
 // (Win32 window / Android surface); its handle is the "native window" the game hands to vkCreateViSurfaceNN, which
 // the Vulkan bridge turns into the platform's surface.
+#include <algorithm>
 #include <cstdlib>
 #include <memory>
 #include <mutex>
@@ -10,6 +11,7 @@
 
 #include "kernel.h"
 #include "platform.h"
+#include "touch_layout.h"
 
 namespace nx {
 
@@ -24,6 +26,12 @@ uint64_t display_period_ns() {
         return uint64_t(1'000'000'000ull / uint64_t(hz));
     }();
     return p;
+}
+
+// Effective vsync/present period scaled by the active slow-motion speed (100% = normal 60 Hz, 25% = 15 Hz, etc.).
+uint64_t effective_display_period_ns() {
+    int pct = std::clamp(plat::game_speed_pct(), 5, 100);
+    return display_period_ns() * 100ull / uint64_t(pct);
 }
 
 namespace {
@@ -59,11 +67,36 @@ std::shared_ptr<EventState> g_vsync = std::make_shared<EventState>();
 
 void vsync_thread() {
     plat::set_thread_name("vsync");
-    uint64_t next = plat::monotonic_ns();
+    uint64_t prev = plat::monotonic_ns();
     for (;;) {
-        next += display_period_ns();
-        int64_t wait = int64_t(next - plat::monotonic_ns());
-        if (wait > 0) plat::sleep_ns(wait);
+        if (plat::frame_paused()) {
+            if (plat::consume_vsync_step() > 0) {
+                g_vsync->signaled = true;
+                notify_all();
+                prev = plat::monotonic_ns();
+                continue;
+            }
+            plat::sleep_ns(6'000'000);
+            prev = plat::monotonic_ns();
+            continue;
+        }
+        uint64_t gen = plat::game_speed_gen();
+        uint64_t period = effective_display_period_ns();
+        uint64_t target = prev + period;
+        for (;;) {
+            if (plat::frame_paused()) break;
+            uint64_t now = plat::monotonic_ns();
+            if (plat::game_speed_gen() != gen) {
+                gen = plat::game_speed_gen();
+                period = effective_display_period_ns();
+                target = prev + period;
+            }
+            if (now >= target) break;
+            plat::sleep_ns(int64_t(std::min<uint64_t>(target - now, 8'000'000ull)));
+        }
+        if (plat::frame_paused()) continue;
+        uint64_t now = plat::monotonic_ns();
+        prev = (now > target + period) ? now : target;
         g_vsync->signaled = true;
         notify_all();
     }

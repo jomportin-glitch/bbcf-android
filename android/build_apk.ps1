@@ -18,6 +18,9 @@ if ($cmakeDir) { $env:PATH = "$($cmakeDir.FullName)\bin;$env:PATH" }
 $ndk = if (Test-Path "$sdk\ndk\28.2.13676358") { "$sdk\ndk\28.2.13676358" } else { (Get-ChildItem "$sdk\ndk" -Directory -ErrorAction SilentlyContinue | Sort-Object Name | Select-Object -Last 1).FullName }
 $bt = if (Test-Path "$sdk\build-tools\35.0.0") { "$sdk\build-tools\35.0.0" } else { (Get-ChildItem "$sdk\build-tools" -Directory -ErrorAction SilentlyContinue | Sort-Object Name | Select-Object -Last 1).FullName }
 $jar = if (Test-Path "$sdk\platforms\android-35\android.jar") { "$sdk\platforms\android-35\android.jar" } else { (Get-ChildItem "$sdk\platforms\android-*\android.jar" -ErrorAction SilentlyContinue | Sort-Object FullName | Select-Object -Last 1).FullName }
+if (-not $env:VULKAN_SDK -and (Test-Path "$root\private\third_party\Vulkan-Headers-1.4.357")) {
+    $env:VULKAN_SDK = "$root\private\third_party\Vulkan-Headers-1.4.357"
+}
 # Hades keeps the layout from before there were other games (private\apk, private\ba).
 $priv = if ($Game -eq "hades") { "$root\private" } else { "$root\private\$Game" }
 $out = if ($Nce) { "$priv\apk_nce" } else { "$priv\apk" }
@@ -80,9 +83,10 @@ if (Test-Path $iconRes) {
 $linkArgs = @()
 if ($TestPackage) {
     $text = [System.IO.File]::ReadAllText($manifest) -replace 'android:label="([^"]*)"', 'android:label="$1 (NCE)"'
+    $package = ([regex]::Match($text, 'package="([^"]+)"')).Groups[1].Value
+    $text = $text -replace [regex]::Escape("android:authorities=`"$package.logprovider`""), "android:authorities=`"$package.nce.logprovider`""
     $manifest = "$out\AndroidManifest.test.xml"
     [System.IO.File]::WriteAllText($manifest, $text)
-    $package = ([regex]::Match($text, 'package="([^"]+)"')).Groups[1].Value
     $linkArgs += @("--rename-manifest-package", "$package.nce")
 }
 & "$bt\aapt2.exe" link -o "$out\base.apk" -I $jar --manifest $manifest @linkArgs @resZips
@@ -111,9 +115,10 @@ if (Test-Path $java) {
     $sources = @((Get-ChildItem $java -Recurse -Filter *.java).FullName)
     & "$jdk\bin\javac.exe" -encoding UTF-8 -source 1.8 -target 1.8 -Xlint:-options -bootclasspath $jar -d "$out\classes" @sources
     if ($LASTEXITCODE) { throw "javac failed" }
-    $classes = @((Get-ChildItem "$out\classes" -Recurse -Filter *.class).FullName)
+    & "$jdk\bin\jar.exe" cf "$out\classes.jar" -C "$out\classes" .
+    if ($LASTEXITCODE) { throw "jar failed" }
     $env:JAVA_HOME = $jdk
-    & "$bt\d8.bat" --release --min-api 29 --lib $jar --output "$out\dex" @classes
+    & "$bt\d8.bat" --release --min-api 29 --lib $jar --output "$out\dex" "$out\classes.jar"
     if ($LASTEXITCODE) { throw "d8 failed" }
     [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($apk, "$out\dex\classes.dex", "classes.dex", "Optimal") | Out-Null
 }

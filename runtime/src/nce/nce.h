@@ -42,6 +42,8 @@ uint64_t hook(uint64_t addr, HleFn fn);
 
 // The Switch's 19.2 MHz system tick, from the host's virtual counter (what the patched mrs CNTPCT_EL0 returns).
 uint64_t tick();
+// Keep inline counter stubs in sync with paused/stepped guest time.
+void sync_tick_offset();
 
 // Crash handler (platform_android.cpp): the guest registers when the fault is in guest code (true), from the signal's
 // context, into c.

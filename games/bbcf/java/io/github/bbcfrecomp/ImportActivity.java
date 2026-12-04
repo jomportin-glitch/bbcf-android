@@ -16,13 +16,19 @@ import android.widget.ProgressBar;
 import android.widget.TextView;
 
 import java.io.File;
+import java.util.ArrayList;
+import java.util.List;
 
 /**
- * Prepares BlazBlue: Central Fiction once on device: checks the NSP/XCI with prod.keys, extracts gzip/shader/*.bnshgz,
- * and translates its shaders into Internal storage/BlazBlue Central Fiction/spirv (Importer, games/bbcf/import).
+ * Prepares BlazBlue: Central Fiction once on device: checks the base NSP/XCI (and optional update/DLC NSPs) with
+ * prod.keys, extracts gzip/shader/*.bnshgz, and translates shaders into Internal storage/BlazBlue Central Fiction/spirv
+ * (Importer, games/bbcf/import).
  */
 public class ImportActivity extends Activity {
     static final String EXTRA_URI = "uri", EXTRA_NAME = "name";
+    static final String EXTRA_UPDATE_URI = "update_uri", EXTRA_UPDATE_NAME = "update_name";
+    static final String EXTRA_DLC_URIS = "dlc_uris", EXTRA_DLC_NAMES = "dlc_names";
+    static final String EXTRA_DLC_DIRS = "dlc_dirs", EXTRA_IMPORT_KEY = "import_key";
 
     TextView status;
     ProgressBar bar;
@@ -94,6 +100,12 @@ public class ImportActivity extends Activity {
     void start() {
         final Uri uri = Uri.parse(getIntent().getStringExtra(EXTRA_URI));
         final String name = getIntent().getStringExtra(EXTRA_NAME);
+        final String updateUriStr = getIntent().getStringExtra(EXTRA_UPDATE_URI);
+        final String updateName = getIntent().getStringExtra(EXTRA_UPDATE_NAME);
+        final ArrayList<String> dlcUris = getIntent().getStringArrayListExtra(EXTRA_DLC_URIS);
+        final ArrayList<String> dlcNames = getIntent().getStringArrayListExtra(EXTRA_DLC_NAMES);
+        final String[] dlcDirs = getIntent().getStringArrayExtra(EXTRA_DLC_DIRS);
+        final String importKey = getIntent().getStringExtra(EXTRA_IMPORT_KEY);
         final File keys = Launcher.keysFile(this, "prod.keys"), titleKeys = Launcher.keysFile(this, "title.keys");
         final File data = Launcher.dataDir(), work = new File(getCacheDir(), "import");
         if (!data.exists()) data.mkdirs();
@@ -104,14 +116,53 @@ public class ImportActivity extends Activity {
             public void run() {
                 int rc;
                 String error = "";
-                try (ParcelFileDescriptor pfd = getContentResolver().openFileDescriptor(uri, "r")) {
+                List<ParcelFileDescriptor> opened = new ArrayList<>();
+                try {
+                    ParcelFileDescriptor pfd = Launcher.openFd(ImportActivity.this, uri);
+                    if (pfd == null) throw new IllegalStateException("cannot open game file");
+                    opened.add(pfd);
+
+                    int updateFd = -1;
+                    if (updateUriStr != null && !updateUriStr.isEmpty()) {
+                        ParcelFileDescriptor upfd = Launcher.openFd(ImportActivity.this, Uri.parse(updateUriStr));
+                        if (upfd == null) throw new IllegalStateException("cannot open update file");
+                        opened.add(upfd);
+                        updateFd = upfd.getFd();
+                    }
+
+                    int dlcCount = dlcUris != null ? dlcUris.size() : 0;
+                    int[] dlcFds = new int[dlcCount];
+                    String[] dlcNameArr = new String[dlcCount];
+                    for (int i = 0; i < dlcCount; i++) {
+                        dlcFds[i] = -1;
+                        dlcNameArr[i] = (dlcNames != null && i < dlcNames.size()) ? dlcNames.get(i) : ("dlc_" + i + ".nsp");
+                        try {
+                            ParcelFileDescriptor dpfd = Launcher.openFd(ImportActivity.this, Uri.parse(dlcUris.get(i)));
+                            if (dpfd != null) {
+                                opened.add(dpfd);
+                                dlcFds[i] = dpfd.getFd();
+                            }
+                        } catch (Exception ignored) {
+                        }
+                    }
+
                     int jobs = Math.max(2, Runtime.getRuntime().availableProcessors());
-                    rc = Importer.run(pfd.getFd(), name, keys.getPath(), titleKeys.exists() ? titleKeys.getPath() : "",
+                    rc = Importer.run(pfd.getFd(), name, updateFd, updateName != null ? updateName : "",
+                            dlcFds, dlcNameArr, dlcDirs != null ? dlcDirs : new String[0],
+                            importKey != null ? importKey : name,
+                            keys.getPath(), titleKeys.exists() ? titleKeys.getPath() : "",
                             data.getPath(), work.getPath(), jobs);
                     if (rc != 0) error = Importer.error();
                 } catch (Exception e) {
                     rc = 1;
                     error = String.valueOf(e.getMessage());
+                } finally {
+                    for (ParcelFileDescriptor f : opened) {
+                        try {
+                            f.close();
+                        } catch (Exception ignored) {
+                        }
+                    }
                 }
                 final int result = rc;
                 final String message = error;

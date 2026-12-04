@@ -22,6 +22,13 @@ public class LogProvider extends ContentProvider {
 
     @Override
     public String getType(Uri uri) {
+        String p = uri != null ? uri.getPath() : null;
+        if (p != null) {
+            String low = p.toLowerCase();
+            if (low.endsWith(".zip")) return "application/zip";
+            if (low.endsWith(".png")) return "image/png";
+            if (low.endsWith(".jpg") || low.endsWith(".jpeg")) return "image/jpeg";
+        }
         return "text/plain";
     }
 

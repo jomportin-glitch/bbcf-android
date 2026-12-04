@@ -75,10 +75,17 @@ void transition(VkCommandBuffer cb, GpuImage& img, VkImageLayout to);
 bool present_pass_wanted();
 bool present_pass_targets(VkFormat format, const std::vector<VkImage>& images, VkExtent2D extent,
                           VkSurfaceTransformFlagBitsKHR transform);
-bool present_pass_record(VkCommandBuffer cb, GpuImage& src, const int32_t* crop, uint32_t index);
+bool present_pass_record(VkCommandBuffer cb, GpuImage& src, const int32_t* crop, uint32_t index,
+                         bool is_paused_redraw = false, bool src_upright = false);
 void present_pass_release();  // its views of the swapchain images, before the swapchain is destroyed
 bool present_pass_failed();   // the pass could not be made: frames are blitted, upright
 GpuImage* present_pass_test_target();  // NX_PRESENT_TEST: an offscreen "display" for the pass (headless dumps)
+void present_get_last_transform(float out_box[4], uint32_t& src_w, uint32_t& src_h, int32_t out_crop[4]);
+// Visual frame-history ring buffer (nvn_present.cpp) for frame-by-frame visual rewind while paused.
+int present_history_capacity();
+void present_history_sync(int want_frames);
+void present_history_capture(VkCommandBuffer cb, GpuImage& src, const int32_t* crop);
+GpuImage* present_history_image(int rewind_offset);
 // nvn_bc.cpp: BC textures decoded on the CPU where the GPU has no textureCompressionBC (NX_FORCE_BC_DECODE=1 anyway).
 bool bc_host_decode(uint32_t nvn_format);         // a BC format this device cannot sample (BC6H excepted)
 VkFormat bc_decoded_format(uint32_t nvn_format);  // what it is stored as instead
@@ -158,6 +165,7 @@ void frame_wait_all();
 uint64_t frame_upload_used();
 uint64_t frame_ring_size();  // the slots' upload ring (0: synchronous submits, no ring)
 uint64_t frame_completed();  // the serial of the last retired submit (for free_retired_images)
+uint64_t frame_submitted();  // the serial of the most recently submitted GPU command buffer
 Upload frame_upload_alloc(uint64_t size, uint64_t align);
 VkDescriptorSet frame_descriptor_set(VkDescriptorSetLayout layout);
 // Pipelined: a submit with dispatches is split after the last one; its first part is queued at once and carries the

@@ -44,6 +44,7 @@
 #include "kernel.h"
 #include "platform.h"
 #include "platform_android.h"
+#include "touch_layout.h"
 
 // Android audio out: AAudio (split from platform_android.cpp).
 namespace nx::plat {
@@ -113,15 +114,32 @@ aaudio_data_callback_result_t audio_cb(AAudioStream*, void*, void* out, int32_t 
         g_occ_min.store(std::min(g_occ_min.load(std::memory_order_relaxed), occupancy), std::memory_order_relaxed);
         g_occ_max.store(std::max(g_occ_max.load(std::memory_order_relaxed), occupancy), std::memory_order_relaxed);
         const uint64_t n = std::min<uint64_t>(uint64_t(frames), occupancy);
-        for (uint64_t k = 0; k < n; k++) dst[k] = g_ring[(g_read + k) % kRingFrames];
-        g_read += n;
-        g_device += uint64_t(frames);
-        missing = size_t(frames) - size_t(n);
-        if (missing) std::memset(dst + n, 0, missing * 4);  // underrun: silence
-        const uint64_t due = g_read + g_delay_frames.load(std::memory_order_relaxed);
-        while (!g_pending.empty() && g_pending.front().end <= due) {
-            finished.push_back(g_pending.front().ctx);
-            g_pending.pop_front();
+        if (frame_paused()) {
+            std::memset(dst, 0, size_t(frames) * 4);
+            // Freeze audio playback & completion callbacks while paused; advance only by stepped frames on F+.
+            uint32_t budget = consume_audio_out_frames(uint32_t(frames));
+            if (budget > 0) {
+                const uint64_t step_n = std::min<uint64_t>(budget, occupancy);
+                g_read += step_n;
+                g_device += step_n;
+                const uint64_t due = g_read + g_delay_frames.load(std::memory_order_relaxed);
+                while (!g_pending.empty() && g_pending.front().end <= due) {
+                    finished.push_back(g_pending.front().ctx);
+                    g_pending.pop_front();
+                }
+            }
+            missing = 0;
+        } else {
+            for (uint64_t k = 0; k < n; k++) dst[k] = g_ring[(g_read + k) % kRingFrames];
+            g_read += n;
+            g_device += uint64_t(frames);
+            missing = size_t(frames) - size_t(n);
+            if (missing) std::memset(dst + n, 0, missing * 4);  // underrun: silence
+            const uint64_t due = g_read + g_delay_frames.load(std::memory_order_relaxed);
+            while (!g_pending.empty() && g_pending.front().end <= due) {
+                finished.push_back(g_pending.front().ctx);
+                g_pending.pop_front();
+            }
         }
         pending_now = g_pending.size();
     }

@@ -36,6 +36,7 @@
 #include <fstream>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -95,12 +96,12 @@ std::string tid_str(uint64_t t) {
     return b;
 }
 
-// ---- storages: a readable byte range; read() throws on any short read ----
+// ---- storages: a readable byte range; read() throws on any short read (thread safe, no shared mutable buffers) ----
 
 struct Storage {
     uint64_t size = 0;
     virtual ~Storage() = default;
-    virtual void read(uint64_t off, void* dst, size_t n) = 0;
+    virtual void read(uint64_t off, void* dst, size_t n) const = 0;
 };
 
 struct FdStorage : Storage {
@@ -111,7 +112,7 @@ struct FdStorage : Storage {
         if (fstat(fd, &st) != 0) fail("%s: cannot stat (%s)", name.c_str(), strerror(errno));
         size = uint64_t(st.st_size);
     }
-    void read(uint64_t off, void* dst, size_t n) override {
+    void read(uint64_t off, void* dst, size_t n) const override {
         if (off + n > size) fail("%s: read past the end (offset %llu)", name.c_str(), (unsigned long long)off);
         uint8_t* p = static_cast<uint8_t*>(dst);
         while (n) {
@@ -124,13 +125,13 @@ struct FdStorage : Storage {
 };
 
 struct SubStorage : Storage {
-    Storage* parent;
+    const Storage* parent;
     uint64_t base;
-    SubStorage(Storage* p, uint64_t b, uint64_t s) : parent(p), base(b) {
+    SubStorage(const Storage* p, uint64_t b, uint64_t s) : parent(p), base(b) {
         size = s;
         if (b + s > p->size) fail("a content entry lies outside its container (truncated NSP/XCI?)");
     }
-    void read(uint64_t off, void* dst, size_t n) override {
+    void read(uint64_t off, void* dst, size_t n) const override {
         if (off + n > size) fail("read past the end of a content entry");
         parent->read(base + off, dst, n);
     }
@@ -143,7 +144,7 @@ struct CatStorage : Storage {
     explicit CatStorage(std::vector<Storage*> p) : parts(std::move(p)) {
         for (Storage* s : parts) start.push_back(size), size += s->size;
     }
-    void read(uint64_t off, void* dst, size_t n) override {
+    void read(uint64_t off, void* dst, size_t n) const override {
         if (off + n > size) fail("read past the end of the split image");
         uint8_t* out = static_cast<uint8_t*>(dst);
         while (n) {
@@ -159,43 +160,48 @@ struct CatStorage : Storage {
 constexpr size_t kChunk = 4u << 20;
 
 // AES-CTR section: counter = upper IV : ((abs + offset) >> 4).
-void ctr_read(Storage* raw, uint64_t raw_off, uint64_t ctr_off, const Aes128& key, const uint8_t upper[8], void* dst,
-              size_t n, std::vector<uint8_t>& buf) {
+void ctr_read(const Storage* raw, uint64_t raw_off, uint64_t ctr_off, const Aes128& key, const uint8_t upper[8], void* dst,
+              size_t n) {
     // raw_off/ctr_off address the first byte wanted; decrypt from the 16-byte block that contains it
     if ((raw_off - ctr_off) & 15) fail("encrypted data not aligned with its counter");
     uint64_t skip = ctr_off & 15;
     uint8_t* out = static_cast<uint8_t*>(dst);
+    uint8_t small_buf[4096];
+    std::vector<uint8_t> heap_buf;
     while (n) {
         size_t want = std::min<size_t>(n, kChunk);
         size_t span = size_t((skip + want + 15) & ~uint64_t(15));
         uint64_t rstart = raw_off - skip;
         size_t avail = size_t(std::min<uint64_t>(span, raw->size - rstart));
-        buf.resize(span);
-        raw->read(rstart, buf.data(), avail);
-        if (avail < span) std::memset(buf.data() + avail, 0, span - avail);
+        uint8_t* work = small_buf;
+        if (span > sizeof(small_buf)) {
+            heap_buf.resize(span);
+            work = heap_buf.data();
+        }
+        raw->read(rstart, work, avail);
+        if (avail < span) std::memset(work + avail, 0, span - avail);
         uint8_t iv[16];
         std::memcpy(iv, upper, 8);
         wr_be64(iv + 8, (ctr_off - skip) >> 4);
-        aes_ctr(key, iv, buf.data(), span);
-        std::memcpy(out, buf.data() + skip, want);
+        aes_ctr(key, iv, work, span);
+        std::memcpy(out, work + skip, want);
         out += want, n -= want, raw_off += want, ctr_off += want;
         skip = ctr_off & 15;
     }
 }
 
 struct CtrStorage : Storage {
-    Storage* nca;
+    const Storage* nca;
     uint64_t abs;
     const Aes128* key;
     uint8_t upper[8];
-    std::vector<uint8_t> buf;
-    CtrStorage(Storage* n, uint64_t a, uint64_t s, const Aes128* k, const uint8_t up[8]) : nca(n), abs(a), key(k) {
+    CtrStorage(const Storage* n, uint64_t a, uint64_t s, const Aes128* k, const uint8_t up[8]) : nca(n), abs(a), key(k) {
         size = s;
         std::memcpy(upper, up, 8);
     }
-    void read(uint64_t off, void* dst, size_t n) override {
+    void read(uint64_t off, void* dst, size_t n) const override {
         if (off + n > size) fail("read past the end of an NCA section");
-        ctr_read(nca, abs + off, abs + off, *key, upper, dst, n, buf);
+        ctr_read(nca, abs + off, abs + off, *key, upper, dst, n);
     }
 };
 
@@ -241,14 +247,13 @@ BucketTree parse_bucket_tree(const std::vector<uint8_t>& table, size_t entry_siz
 
 // Sparse base section (storage 0 = data at physical_offset + p, decrypted with the virtual counter; 1 = zeros).
 struct SparseStorage : Storage {
-    Storage* nca;
+    const Storage* nca;
     uint64_t abs, phys;
     const Aes128* key;
     uint8_t upper[8];
     std::vector<uint64_t> v, p;
     std::vector<int32_t> si;
-    std::vector<uint8_t> buf;
-    void read(uint64_t off, void* dst, size_t n) override {
+    void read(uint64_t off, void* dst, size_t n) const override {
         if (off + n > size) fail("read past the end of the sparse section");
         uint8_t* out = static_cast<uint8_t*>(dst);
         while (n) {
@@ -256,7 +261,7 @@ struct SparseStorage : Storage {
             uint64_t seg_end = i + 1 < v.size() ? v[i + 1] : size;
             size_t m = size_t(std::min<uint64_t>(n, seg_end - off));
             if (si[i] == 0)
-                ctr_read(nca, phys + p[i] + (off - v[i]), abs + off, *key, upper, out, m, buf);
+                ctr_read(nca, phys + p[i] + (off - v[i]), abs + off, *key, upper, out, m);
             else
                 std::memset(out, 0, m);
             out += m, off += m, n -= m;
@@ -266,7 +271,7 @@ struct SparseStorage : Storage {
 
 // The update's physical data: AES-CTR-Ex (generation per piece).
 struct CtrExStorage : Storage {
-    Storage* nca;
+    const Storage* nca;
     uint64_t abs;
     const Aes128* key;
     uint8_t upper[8];  // the fs header's; bytes 4..7 replaced by each piece's generation
@@ -274,8 +279,7 @@ struct CtrExStorage : Storage {
     std::vector<uint8_t> enc_;
     std::vector<uint32_t> gen_;
     uint64_t covered = 0;  // the pieces cover [0, covered); after it (the tables) the fs header's own counter
-    std::vector<uint8_t> buf;
-    void read(uint64_t off, void* dst, size_t n) override {
+    void read(uint64_t off, void* dst, size_t n) const override {
         if (off + n > size) fail("read past the end of the patch section");
         uint8_t* out = static_cast<uint8_t*>(dst);
         while (n) {
@@ -295,17 +299,17 @@ struct CtrExStorage : Storage {
             if (plain)
                 nca->read(abs + off, out, m);
             else
-                ctr_read(nca, abs + off, abs + off, *key, iv_up, out, m, buf);
+                ctr_read(nca, abs + off, abs + off, *key, iv_up, out, m);
             out += m, off += m, n -= m;
         }
     }
 };
 
 struct IndirectStorage : Storage {
-    Storage* st[2];
+    const Storage* st[2];
     std::vector<uint64_t> v, p;
     std::vector<int32_t> si;
-    void read(uint64_t off, void* dst, size_t n) override {
+    void read(uint64_t off, void* dst, size_t n) const override {
         if (off + n > size) fail("read past the end of the patched RomFS");
         uint8_t* out = static_cast<uint8_t*>(dst);
         while (n) {
@@ -317,6 +321,75 @@ struct IndirectStorage : Storage {
             int32_t s = si[i];
             if (s != 0 && s != 1) fail("patched RomFS: bad storage index %d", s);
             st[s]->read(p[i] + (off - v[i]), out, m);
+            out += m, off += m, n -= m;
+        }
+    }
+};
+
+bool lz4_decompress(const uint8_t* src, size_t n, uint8_t* dst, size_t cap);
+
+// Compressed section data level (Horizon 14.0.0+ CompressionInfo BKTR at fs header +0x178).
+struct CompressedStorage : Storage {
+    const Storage* raw = nullptr;
+    std::vector<uint64_t> v, p;
+    std::vector<uint8_t> type;
+    std::vector<uint32_t> psz;
+
+    struct CacheSlot {
+        uint64_t idx = ~0ull;
+        uint64_t stamp = 0;
+        std::vector<uint8_t> buf;
+    };
+    mutable std::mutex mu;
+    mutable std::array<CacheSlot, 8> cache{};
+    mutable uint64_t clock = 0;
+
+    void read(uint64_t off, void* dst, size_t n) const override {
+        if (off + n > size) fail("read past the end of the compressed section");
+        uint8_t* out = static_cast<uint8_t*>(dst);
+        std::vector<uint8_t> comp_buf;
+        while (n) {
+            size_t i = size_t(std::upper_bound(v.begin(), v.end(), off) - v.begin());
+            if (i == 0) fail("compressed section: no entry for offset %llu", (unsigned long long)off);
+            i--;
+            uint64_t vstart = v[i];
+            uint64_t vend = i + 1 < v.size() ? v[i + 1] : size;
+            uint64_t in = off - vstart;
+            size_t m = size_t(std::min<uint64_t>(n, vend - off));
+            uint8_t t = type[i];
+            if (t == 0) {
+                raw->read(p[i] + in, out, m);
+            } else if (t == 1) {
+                std::memset(out, 0, m);
+            } else if (t == 3) {
+                size_t blk_sz = size_t(vend - vstart);
+                std::lock_guard lk(mu);
+                CacheSlot* hit = nullptr;
+                CacheSlot* lru = &cache[0];
+                for (CacheSlot& s : cache) {
+                    if (s.idx == i) {
+                        hit = &s;
+                        break;
+                    }
+                    if (s.stamp < lru->stamp) lru = &s;
+                }
+                if (!hit) {
+                    if (psz[i] == 0 || p[i] + psz[i] > raw->size)
+                        fail("compressed section: bad LZ4 block %zu (off %llu, size %u)", i,
+                             (unsigned long long)p[i], psz[i]);
+                    comp_buf.resize(psz[i]);
+                    raw->read(p[i], comp_buf.data(), comp_buf.size());
+                    lru->buf.resize(blk_sz);
+                    if (!lz4_decompress(comp_buf.data(), comp_buf.size(), lru->buf.data(), blk_sz))
+                        fail("compressed section: LZ4 block %zu failed to decompress", i);
+                    lru->idx = i;
+                    hit = lru;
+                }
+                hit->stamp = ++clock;
+                std::memcpy(out, hit->buf.data() + in, m);
+            } else {
+                fail("compressed section: unsupported compression type %u", t);
+            }
             out += m, off += m, n -= m;
         }
     }
@@ -458,8 +531,9 @@ struct Section {
     uint8_t upper[8];
     uint8_t partition() const { return fs[2]; }
     uint8_t crypt() const { return fs[4]; }
-    bool is_patch() const { return rd32(fs + 0x110) == 0x52544B42 && rd32(fs + 0x118) > 0; }   // indirect "BKTR"
-    bool is_sparse() const { return rd32(fs + 0x158) == 0x52544B42 && rd32(fs + 0x160) > 0; }  // sparse "BKTR"
+    bool is_patch() const { return rd32(fs + 0x110) == 0x52544B42 && rd32(fs + 0x118) > 0; }       // indirect "BKTR"
+    bool is_sparse() const { return rd32(fs + 0x158) == 0x52544B42 && rd32(fs + 0x160) > 0; }      // sparse "BKTR"
+    bool is_compressed() const { return rd32(fs + 0x188) == 0x52544B42 && rd32(fs + 0x190) > 0; }  // compression "BKTR"
 };
 
 struct Nca {
@@ -588,8 +662,7 @@ Storage* sparse_section(Nca& n, int i) {
     uint8_t up[8];
     std::memcpy(up, s.upper, 4);
     wr_be32(up + 4, uint32_t(gen) << 16);
-    std::vector<uint8_t> buf;
-    ctr_read(n.file.get(), phys + b_off, phys + b_off, n.key, up, table.data(), table.size(), buf);
+    ctr_read(n.file.get(), phys + b_off, phys + b_off, n.key, up, table.data(), table.size());
     BucketTree t = parse_bucket_tree(table, 0x14, count, "sparse table");
     if (t.end != s.size) fail("%s: sparse table covers %llu bytes, the section has %llu", n.name.c_str(), (unsigned long long)t.end, (unsigned long long)s.size);
     for (int32_t e = 0; e < count; e++) {
@@ -649,6 +722,51 @@ Storage* patched_section(Nca& n, int i, Storage* base) {
     in->size = ti.end;
     if (in->v.empty() || in->v[0] != 0) fail("%s: indirect table does not start at 0", n.name.c_str());
     n.owned.push_back(std::move(in));
+    return n.owned.back().get();
+}
+
+// Wrap a RomFS section's IVFC data level, decompressing it via CompressionInfo if compressed.
+const Storage* romfs_data_storage(Nca& n, int i, const Storage* raw_sec, uint64_t& level_off, uint64_t& level_size) {
+    const Section& s = n.sec[i];
+    const uint8_t* fs = s.fs;
+    const uint8_t* iv = fs + 0x8;
+    if (rd32(iv) != 0x43465649) fail("%s: RomFS section without an IVFC header", n.name.c_str());
+    uint32_t levels = rd32(iv + 0xC);
+    if (levels < 2 || levels > 7) fail("%s: IVFC with %u levels", n.name.c_str(), levels);
+    const uint8_t* lv = iv + 0x10 + 0x18 * (levels - 2);
+    uint64_t lv_off = rd64(lv), lv_size = rd64(lv + 8);
+    if (lv_off + lv_size > raw_sec->size) fail("%s: RomFS lies outside its section", n.name.c_str());
+    if (!s.is_compressed()) {
+        level_off = lv_off;
+        level_size = lv_size;
+        return raw_sec;
+    }
+    uint64_t comp_off = rd64(fs + 0x178), comp_size = rd64(fs + 0x180);
+    int32_t comp_count = int32_t(rd32(fs + 0x190));
+    auto sub = std::make_unique<SubStorage>(raw_sec, lv_off, lv_size);
+    if (comp_off + comp_size > sub->size) fail("%s: compression table outside RomFS data level", n.name.c_str());
+    std::vector<uint8_t> table(comp_size);
+    sub->read(comp_off, table.data(), table.size());
+    BucketTree tc = parse_bucket_tree(table, 0x18, comp_count, "compression table");
+    auto cs = std::make_unique<CompressedStorage>();
+    cs->raw = sub.get();
+    cs->size = tc.end;
+    cs->v.reserve(size_t(comp_count));
+    cs->p.reserve(size_t(comp_count));
+    cs->type.reserve(size_t(comp_count));
+    cs->psz.reserve(size_t(comp_count));
+    for (int32_t e = 0; e < comp_count; e++) {
+        const uint8_t* p = tc.entry(size_t(e));
+        cs->v.push_back(rd64(p));
+        cs->p.push_back(rd64(p + 8));
+        cs->type.push_back(p[16]);
+        cs->psz.push_back(rd32(p + 20));
+    }
+    if (cs->v.empty() || cs->v[0] != 0) fail("%s: compression table does not start at 0", n.name.c_str());
+    level_off = 0;
+    level_size = cs->size;
+    n.owned.push_back(std::move(sub));
+    n.owned.push_back(std::move(cs));
     return n.owned.back().get();
 }
 
@@ -1462,169 +1580,363 @@ int run_import(const std::vector<InputFile>& inputs, const Options& opt, std::st
 
 // ---- the game read in place (nxgame.h) ----
 
+namespace {
+
+struct RomFsData {
+    const Storage* storage = nullptr;
+    uint64_t level_off = 0, level_size = 0, data_off = 0;
+    std::map<std::string, GameImage::Entry> entries;       // every file and folder (folders: dir = true)
+    std::map<std::string, std::vector<std::string>> kids;  // folder -> its children's names
+
+    const GameImage::Entry* find(const std::string& path) const {
+        auto it = entries.find(path);
+        return it == entries.end() ? nullptr : &it->second;
+    }
+    std::vector<std::pair<std::string, GameImage::Entry>> list(const std::string& dir) const {
+        std::vector<std::pair<std::string, GameImage::Entry>> out;
+        auto it = kids.find(dir);
+        if (it == kids.end()) return out;
+        for (const std::string& name : it->second)
+            out.push_back({name, entries.at(dir.empty() ? name : dir + "/" + name)});
+        return out;
+    }
+    size_t file_count() const {
+        size_t n = 0;
+        for (auto& [p, e] : entries) n += !e.dir;
+        return n;
+    }
+    uint64_t read(const GameImage::Entry& file, uint64_t off, void* dst, uint64_t n) const {
+        if (!storage || file.dir || off >= file.size) return 0;
+        n = std::min(n, file.size - off);
+        if (n == 0) return 0;
+        try {
+            storage->read(level_off + data_off + file.off + off, dst, size_t(n));
+            return n;
+        } catch (const Fail&) {
+            return 0;
+        }
+    }
+};
+
+void parse_romfs_data(Nca& n, int sec, const Storage* raw_sec, RomFsData& out) {
+    const std::string& name = n.name;
+    out.storage = romfs_data_storage(n, sec, raw_sec, out.level_off, out.level_size);
+    const Storage* st = out.storage;
+    uint8_t rh[0x50];
+    st->read(out.level_off, rh, sizeof rh);
+    uint64_t dir_off = rd64(rh + 0x18), dir_size = rd64(rh + 0x20), file_off = rd64(rh + 0x38), file_size = rd64(rh + 0x40);
+    out.data_off = rd64(rh + 0x48);
+    if (rd64(rh) != 0x50 || dir_size > (64u << 20) || file_size > (64u << 20) || dir_off + dir_size > out.level_size ||
+        file_off + file_size > out.level_size)
+        fail("%s: the RomFS header does not decrypt (wrong title key or base/update mismatch?)", name.c_str());
+    std::vector<uint8_t> dirs(dir_size), filet(file_size);
+    if (dir_size) st->read(out.level_off + dir_off, dirs.data(), dirs.size());
+    if (file_size) st->read(out.level_off + file_off, filet.data(), filet.size());
+    std::vector<RomfsFile> rf;
+    std::vector<std::string> rd;
+    if (dir_size >= 0x18) walk_romfs(dirs, filet, 0, "", rf, rd, 0);
+    auto parent_of = [](const std::string& p) {
+        size_t s = p.rfind('/');
+        return s == std::string::npos ? std::string() : p.substr(0, s);
+    };
+    auto name_of = [](const std::string& p) {
+        size_t s = p.rfind('/');
+        return s == std::string::npos ? p : p.substr(s + 1);
+    };
+    out.entries[""] = GameImage::Entry{0, 0, true};
+    for (const std::string& dpath : rd) {
+        out.entries[dpath] = GameImage::Entry{0, 0, true};
+        out.kids[parent_of(dpath)].push_back(name_of(dpath));
+    }
+    for (const RomfsFile& f : rf) {
+        if (out.data_off + f.off + f.size > out.level_size) fail("RomFS: %s lies outside the image", f.path.c_str());
+        out.entries[f.path] = GameImage::Entry{f.off, f.size, false};
+        out.kids[parent_of(f.path)].push_back(name_of(f.path));
+    }
+}
+
+bool is_update_program(const Nca& n) {
+    for (int i = 0; i < 4; i++)
+        if (n.sec[i].present && n.sec[i].partition() == 0 && n.sec[i].is_patch()) return true;
+    return (n.title_id & 0xFFFull) == 0x800ull;
+}
+
+struct ScannedInputs {
+    std::vector<std::unique_ptr<Storage>> files;
+    std::vector<std::unique_ptr<Nca>> programs;
+    std::vector<std::unique_ptr<Nca>> aocs;
+};
+
+ScannedInputs scan_inputs(const std::vector<InputFile>& inputs) {
+    if (!crypto_self_test()) fail("internal error: crypto self-test failed");
+    Keys keys;
+    bool have_prod = false;
+    struct Cont {
+        std::string name;
+        Storage* st;
+        bool xci;
+    };
+    ScannedInputs out;
+    std::vector<Cont> conts;
+    std::map<std::string, std::map<int, Storage*>> split;
+    for (const InputFile& in : inputs) {
+        std::string n = lower(in.name);
+        if (n == "prod.keys" || n == "keys.txt" || n == "keys.dat") {
+            FdStorage s(in.fd, in.name);
+            keys.load_prod(read_small(s, 1 << 20));
+            have_prod = true;
+        } else if (n == "title.keys") {
+            FdStorage s(in.fd, in.name);
+            keys.load_title(read_small(s, 4 << 20));
+        } else if (ends_with(n, ".nsp") || ends_with(n, ".xci")) {
+            out.files.push_back(std::make_unique<FdStorage>(in.fd, in.name));
+            conts.push_back({in.name, out.files.back().get(), ends_with(n, ".xci")});
+        } else {
+            size_t d = n.size();
+            while (d > 0 && isdigit(uint8_t(n[d - 1]))) d--;
+            size_t cut = std::string::npos;
+            if (d < n.size() && d >= 3 && n.compare(d - 3, 3, ".xc") == 0 && n.size() - d == 1)
+                cut = d - 3;
+            else if (d < n.size() && d >= 5 && n.compare(d - 5, 5, ".xci.") == 0)
+                cut = d - 5;
+            if (cut != std::string::npos) {
+                out.files.push_back(std::make_unique<FdStorage>(in.fd, in.name));
+                split[in.name.substr(0, cut)][int(strtol(n.c_str() + d, nullptr, 10))] = out.files.back().get();
+            }
+        }
+    }
+    for (auto& [stem, parts] : split) {
+        std::vector<Storage*> list;
+        if (parts.begin()->first != 0) fail("%s: the first part of the split XCI (.xc0 / .xci.00) is missing", stem.c_str());
+        int expect = 0;
+        for (auto& [idx, st] : parts) {
+            if (idx != expect++) fail("%s: a part of the split XCI is missing", stem.c_str());
+            list.push_back(st);
+        }
+        out.files.push_back(std::make_unique<CatStorage>(std::move(list)));
+        conts.push_back({stem + ".xci", out.files.back().get(), true});
+    }
+    if (!have_prod) fail("prod.keys is missing");
+    if (conts.empty()) fail("no .nsp or .xci file");
+    uint8_t hk[32];
+    if (!keys.header_key(hk)) fail("prod.keys has no header_key");
+
+    struct Ent {
+        Storage* st;
+        std::string cont, name;
+        uint64_t off, size;
+    };
+    std::vector<Ent> ents;
+    std::map<std::string, Ticket> tickets;
+    for (const Cont& c : conts) {
+        std::vector<ContEntry> fl = c.xci ? read_xci(c.st, c.name, nullptr) : read_pfs(c.st, 0, false, c.name);
+        for (const ContEntry& f : fl) {
+            ents.push_back({c.st, c.name, f.name, f.off, f.size});
+            if (!ends_with(lower(f.name), ".tik") || f.size < 0x2C0) continue;
+            uint8_t t[0x2C0];
+            c.st->read(f.off, t, sizeof t);
+            if (rd32(t) != 0x10004) continue;
+            Ticket tk;
+            std::memcpy(tk.enc_key, t + 0x180, 16);
+            tk.type = t[0x281];
+            tickets[hex(t + 0x2A0, 16)] = tk;
+            secure_zero(t, sizeof t);
+        }
+    }
+    for (const Ent& e : ents) {
+        std::string n = lower(e.name);
+        if (ends_with(n, ".ncz")) fail("%s: compressed NCZ content is not supported; use an uncompressed NSP/XCI", e.name.c_str());
+        if (!ends_with(n, ".nca")) continue;
+        auto nca = open_nca(e.st, e.off, e.size, e.name, keys, hk, tickets);
+        if (!nca) continue;
+        nca->src = e.cont;
+        if (nca->content_type == 0) out.programs.push_back(std::move(nca));
+        else if (nca->content_type == 5) out.aocs.push_back(std::move(nca));
+    }
+    secure_zero(hk, sizeof hk);
+    return out;
+}
+
+}  // namespace
+
 struct GameImage::Impl {
     std::vector<std::unique_ptr<Storage>> files;
     std::unique_ptr<Nca> base;
+    std::unique_ptr<Nca> patch;
+    struct AocData {
+        std::unique_ptr<Nca> nca;
+        RomFsData romfs;
+    };
+    std::map<int, AocData> aocs;
     uint64_t title = 0;
+    uint64_t update_title = 0;
     std::map<std::string, std::vector<uint8_t>> exefs;
-    // RomFS: section `sec` of `base`, its data level at `level_off` in the section, the file data at `data_off` in it
-    int sec = -1;
-    uint64_t level_off = 0, level_size = 0, data_off = 0;
-    std::map<std::string, Entry> entries;                  // every file and folder (folders: dir = true)
-    std::map<std::string, std::vector<std::string>> kids;  // folder -> its children's names
-
-    // Bytes of the section's decrypted data at [pos, pos + n): no shared state, so any thread may read.
-    void read_section(uint64_t pos, void* dst, size_t n) const {
-        const Section& s = base->sec[sec];
-        if (s.crypt() == 1) {
-            base->file->read(s.off + pos, dst, n);
-            return;
-        }
-        std::vector<uint8_t> buf;
-        ctr_read(base->file.get(), s.off + pos, s.off + pos, base->key, s.upper, dst, n, buf);
-    }
+    RomFsData romfs;
 };
 
 GameImage::GameImage() : impl_(std::make_unique<Impl>()) {}
 GameImage::~GameImage() = default;
 uint64_t GameImage::title_id() const { return impl_->title; }
+bool GameImage::has_update() const { return impl_->patch != nullptr; }
+uint64_t GameImage::update_title_id() const { return impl_->update_title; }
 const std::map<std::string, std::vector<uint8_t>>& GameImage::exefs() const { return impl_->exefs; }
-size_t GameImage::file_count() const {
-    size_t n = 0;
-    for (auto& [p, e] : impl_->entries) n += !e.dir;
-    return n;
-}
-
-const GameImage::Entry* GameImage::find(const std::string& path) const {
-    auto it = impl_->entries.find(path);
-    return it == impl_->entries.end() ? nullptr : &it->second;
-}
-
+size_t GameImage::file_count() const { return impl_->romfs.file_count(); }
+const GameImage::Entry* GameImage::find(const std::string& path) const { return impl_->romfs.find(path); }
 std::vector<std::pair<std::string, GameImage::Entry>> GameImage::list(const std::string& dir) const {
-    std::vector<std::pair<std::string, Entry>> out;
-    auto it = impl_->kids.find(dir);
-    if (it == impl_->kids.end()) return out;
-    for (const std::string& name : it->second)
-        out.push_back({name, impl_->entries.at(dir.empty() ? name : dir + "/" + name)});
+    return impl_->romfs.list(dir);
+}
+uint64_t GameImage::read(const Entry& file, uint64_t off, void* dst, uint64_t n) const {
+    return impl_->romfs.read(file, off, dst, n);
+}
+
+std::vector<int> GameImage::aoc_indices() const {
+    std::vector<int> out;
+    out.reserve(impl_->aocs.size());
+    for (const auto& [idx, _] : impl_->aocs) out.push_back(idx);
     return out;
 }
 
-uint64_t GameImage::read(const Entry& file, uint64_t off, void* dst, uint64_t n) const {
-    if (file.dir || off >= file.size) return 0;
-    n = std::min(n, file.size - off);
+bool GameImage::has_aoc(int index) const { return impl_->aocs.count(index) != 0; }
+
+const GameImage::Entry* GameImage::aoc_find(int index, const std::string& path) const {
+    auto it = impl_->aocs.find(index);
+    return it == impl_->aocs.end() ? nullptr : it->second.romfs.find(path);
+}
+
+std::vector<std::pair<std::string, GameImage::Entry>> GameImage::aoc_list(int index, const std::string& dir) const {
+    auto it = impl_->aocs.find(index);
+    return it == impl_->aocs.end() ? std::vector<std::pair<std::string, Entry>>{} : it->second.romfs.list(dir);
+}
+
+size_t GameImage::aoc_file_count(int index) const {
+    auto it = impl_->aocs.find(index);
+    return it == impl_->aocs.end() ? 0 : it->second.romfs.file_count();
+}
+
+uint64_t GameImage::aoc_read(int index, const Entry& file, uint64_t off, void* dst, uint64_t n) const {
+    auto it = impl_->aocs.find(index);
+    return it == impl_->aocs.end() ? 0 : it->second.romfs.read(file, off, dst, n);
+}
+
+bool inspect_content(const std::vector<InputFile>& inputs, ContentSummary& out, std::string& error) {
+    out = ContentSummary{};
     try {
-        impl_->read_section(impl_->level_off + impl_->data_off + file.off + off, dst, size_t(n));
-        return n;
-    } catch (const Fail&) {
-        return 0;
+        ScannedInputs sc = scan_inputs(inputs);
+        std::set<uint64_t> aoc_set;
+        for (auto& n : sc.programs) {
+            if (!n->key_ok) fail("%s: %s", n->name.c_str(), n->key_problem.c_str());
+            if (is_update_program(*n)) {
+                out.has_update = true;
+                out.update_title_id = n->title_id;
+            } else {
+                out.has_base = true;
+                out.base_title_id = n->title_id;
+            }
+        }
+        for (auto& n : sc.aocs) {
+            if (!n->key_ok) fail("%s: %s", n->name.c_str(), n->key_problem.c_str());
+            // Validate RomFS header decrypts if a RomFS section is present (catches wrong title keys immediately).
+            int sec = -1;
+            for (int i = 0; i < 4 && sec < 0; i++)
+                if (n->sec[i].present && n->sec[i].partition() == 0) sec = i;
+            if (sec >= 0) {
+                Storage* st = plain_section(*n, sec);
+                RomFsData tmp;
+                parse_romfs_data(*n, sec, st, tmp);
+            }
+            aoc_set.insert(n->title_id);
+        }
+        out.aoc_title_ids.assign(aoc_set.begin(), aoc_set.end());
+        return true;
+    } catch (const Fail& e) {
+        error = e.what();
+    } catch (const std::bad_alloc&) {
+        error = "out of memory";
     }
+    return false;
 }
 
 std::unique_ptr<GameImage> GameImage::open(const std::vector<InputFile>& inputs, uint64_t title_id, std::string& error) {
     std::unique_ptr<GameImage> g(new GameImage());
     Impl& im = *g->impl_;
     try {
-        if (!crypto_self_test()) fail("internal error: crypto self-test failed");
-        Keys keys;
-        bool have_prod = false;
-        struct Cont {
-            std::string name;
-            Storage* st;
-            bool xci;
-        };
-        std::vector<Cont> conts;
-        for (const InputFile& in : inputs) {
-            std::string n = lower(in.name);
-            if (n == "prod.keys" || n == "keys.txt" || n == "keys.dat") {
-                FdStorage s(in.fd, in.name);
-                keys.load_prod(read_small(s, 1 << 20));
-                have_prod = true;
-            } else if (n == "title.keys") {
-                FdStorage s(in.fd, in.name);
-                keys.load_title(read_small(s, 4 << 20));
-            } else if (ends_with(n, ".nsp") || ends_with(n, ".xci")) {
-                im.files.push_back(std::make_unique<FdStorage>(in.fd, in.name));
-                conts.push_back({in.name, im.files.back().get(), ends_with(n, ".xci")});
-            }
-        }
-        if (!have_prod) fail("prod.keys is missing");
-        if (conts.empty()) fail("no .nsp or .xci file");
-        uint8_t hk[32];
-        if (!keys.header_key(hk)) fail("prod.keys has no header_key");
+        ScannedInputs sc = scan_inputs(inputs);
+        im.files = std::move(sc.files);
 
-        struct Ent {
-            Storage* st;
-            std::string cont, name;
-            uint64_t off, size;
-        };
-        std::vector<Ent> ents;
-        std::map<std::string, Ticket> tickets;
-        for (const Cont& c : conts) {
-            std::vector<ContEntry> fl = c.xci ? read_xci(c.st, c.name, nullptr) : read_pfs(c.st, 0, false, c.name);
-            for (const ContEntry& f : fl) {
-                ents.push_back({c.st, c.name, f.name, f.off, f.size});
-                if (!ends_with(lower(f.name), ".tik") || f.size < 0x2C0) continue;
-                uint8_t t[0x2C0];
-                c.st->read(f.off, t, sizeof t);
-                if (rd32(t) != 0x10004) continue;
-                Ticket tk;
-                std::memcpy(tk.enc_key, t + 0x180, 16);
-                tk.type = t[0x281];
-                tickets[hex(t + 0x2A0, 16)] = tk;
-                secure_zero(t, sizeof t);
-            }
-        }
-        std::vector<std::unique_ptr<Nca>> programs;
-        for (const Ent& e : ents) {
-            std::string n = lower(e.name);
-            if (ends_with(n, ".ncz")) fail("%s: compressed NCZ content is not supported; use an uncompressed NSP/XCI", e.name.c_str());
-            if (!ends_with(n, ".nca")) continue;
-            auto nca = open_nca(e.st, e.off, e.size, e.name, keys, hk, tickets);
-            if (nca && nca->content_type == 0) programs.push_back(std::move(nca));
-        }
-        secure_zero(hk, sizeof hk);
+        // Choose the target application title ID (base program + optional update program).
+        std::set<uint64_t> titles;
+        for (auto& n : sc.programs) titles.insert(n->title_id & ~0xFFFull);
         uint64_t app = title_id & ~0xFFFull;
-        for (auto& n : programs) {
-            if (app && (n->title_id & ~0xFFFull) != app) continue;
-            bool patch = false, sparse = false;
-            for (int i = 0; i < 4; i++)
-                if (n->sec[i].present && n->sec[i].partition() == 0) patch |= n->sec[i].is_patch(), sparse |= n->sec[i].is_sparse();
-            if (patch) continue;  // an update: the base game only
-            if (sparse) fail("%s holds only part of the game (an update-split title): not supported", n->name.c_str());
-            if (im.base) fail("several games in the files given (%s, %s)", tid_str(im.base->title_id).c_str(), tid_str(n->title_id).c_str());
-            im.base = std::move(n);
+        if (!app) {
+            if (titles.empty()) fail("no base game found");
+            if (titles.size() > 1) {
+                std::string list;
+                for (uint64_t t : titles) list += " " + tid_str(t);
+                fail("several games in the files given (%s)", list.c_str());
+            }
+            app = *titles.begin();
+        }
+        int base_romfs = -1, patch_romfs = -1;
+        for (auto& n : sc.programs) {
+            if ((n->title_id & ~0xFFFull) != app) continue;
+            int romfs = -1;
+            for (int i = 0; i < 4 && romfs < 0; i++)
+                if (n->sec[i].present && n->sec[i].partition() == 0) romfs = i;
+            if (is_update_program(*n)) {
+                if (im.patch)
+                    fail("two updates for the same game (%s, %s): keep only one update",
+                         (im.patch->src + "/" + im.patch->name).c_str(), (n->src + "/" + n->name).c_str());
+                im.patch = std::move(n);
+                patch_romfs = romfs;
+            } else {
+                if (im.base)
+                    fail("several base games in the files given (%s, %s)", tid_str(im.base->title_id).c_str(),
+                         tid_str(n->title_id).c_str());
+                im.base = std::move(n);
+                base_romfs = romfs;
+            }
         }
         if (!im.base) fail(app ? "the files hold no base game of title %s" : "no base game found", tid_str(app).c_str());
         Nca& b = *im.base;
         if (!b.key_ok) fail("%s: %s", b.name.c_str(), b.key_problem.c_str());
+        if (im.patch && !im.patch->key_ok) fail("%s: %s", im.patch->name.c_str(), im.patch->key_problem.c_str());
         im.title = b.title_id;
+        im.update_title = im.patch ? im.patch->title_id : 0;
 
-        // ExeFS, checked block by block against its hash table (as the import does)
-        int exe_sec = -1;
-        for (int i = 0; i < 4 && exe_sec < 0; i++)
-            if (b.sec[i].present && b.sec[i].partition() == 1) exe_sec = i;
-        if (exe_sec < 0) fail("%s has no ExeFS", b.name.c_str());
-        Storage* exe = plain_section(b, exe_sec);
-        const uint8_t* efs = b.sec[exe_sec].fs;
+        // ExeFS: from the update if it has one, else base; checked block by block against its hash table.
+        auto find_exefs = [](const Nca& n) {
+            for (int i = 0; i < 4; i++)
+                if (n.sec[i].present && n.sec[i].partition() == 1) return i;
+            return -1;
+        };
+        Nca* exe_nca = im.patch ? im.patch.get() : im.base.get();
+        int exe_sec = find_exefs(*exe_nca);
+        if (exe_sec < 0 && exe_nca != im.base.get()) {
+            exe_nca = im.base.get();
+            exe_sec = find_exefs(*exe_nca);
+        }
+        if (exe_sec < 0) fail("%s has no ExeFS", exe_nca->name.c_str());
+        Storage* exe = plain_section(*exe_nca, exe_sec);
+        const uint8_t* efs = exe_nca->sec[exe_sec].fs;
         uint32_t pfs_bs = rd32(efs + 0x28);
         uint64_t ht_off = rd64(efs + 0x30), ht_size = rd64(efs + 0x38), pfs_off = rd64(efs + 0x40), pfs_size = rd64(efs + 0x48);
-        if (!pfs_bs || ht_size > (64u << 20) || pfs_size > (1ull << 31)) fail("%s: implausible ExeFS layout", b.name.c_str());
+        if (!pfs_bs || ht_size > (64u << 20) || pfs_size > (1ull << 31)) fail("%s: implausible ExeFS layout", exe_nca->name.c_str());
         std::vector<uint8_t> ht(ht_size), pfs(pfs_size);
         exe->read(ht_off, ht.data(), ht.size());
         uint8_t d[32];
         sha256(ht.data(), ht.size(), d);
-        if (std::memcmp(d, efs + 0x8, 32) != 0) fail("%s: ExeFS hash table check failed (wrong key?)", b.name.c_str());
+        if (std::memcmp(d, efs + 0x8, 32) != 0) fail("%s: ExeFS hash table check failed (wrong key?)", exe_nca->name.c_str());
         exe->read(pfs_off, pfs.data(), pfs.size());
         for (uint64_t k = 0; k * pfs_bs < pfs_size; k++) {
             size_t m = size_t(std::min<uint64_t>(pfs_bs, pfs_size - k * pfs_bs));
             sha256(pfs.data() + k * pfs_bs, m, d);
             if ((k + 1) * 32 > ht.size() || std::memcmp(d, ht.data() + k * 32, 32) != 0)
-                fail("%s: ExeFS block %llu fails its check", b.name.c_str(), (unsigned long long)k);
+                fail("%s: ExeFS block %llu fails its check", exe_nca->name.c_str(), (unsigned long long)k);
         }
         struct Mem : Storage {
             const std::vector<uint8_t>& v;
             explicit Mem(const std::vector<uint8_t>& x) : v(x) { size = x.size(); }
-            void read(uint64_t off, void* dst, size_t n) override {
+            void read(uint64_t off, void* dst, size_t n) const override {
                 if (off + n > size) fail("ExeFS entry outside its partition");
                 std::memcpy(dst, v.data() + off, n);
             }
@@ -1635,49 +1947,46 @@ std::unique_ptr<GameImage> GameImage::open(const std::vector<InputFile>& inputs,
             mem.read(f.off, out.data(), out.size());
         }
 
-        // RomFS: the IVFC data level, its header and tables (read once; the files are read on demand)
-        for (int i = 0; i < 4 && im.sec < 0; i++)
-            if (b.sec[i].present && b.sec[i].partition() == 0) im.sec = i;
-        if (im.sec < 0) fail("%s has no RomFS", b.name.c_str());
-        if (b.sec[im.sec].crypt() != 1 && b.sec[im.sec].crypt() != 3 && b.sec[im.sec].crypt() != 4)
-            fail("%s: RomFS encryption type %d is not handled", b.name.c_str(), b.sec[im.sec].crypt());
-        const uint8_t* iv = b.sec[im.sec].fs + 0x8;
-        if (rd32(iv) != 0x43465649) fail("%s: RomFS section without an IVFC header", b.name.c_str());
-        uint32_t levels = rd32(iv + 0xC);
-        if (levels < 2 || levels > 7) fail("%s: IVFC with %u levels", b.name.c_str(), levels);
-        const uint8_t* lv = iv + 0x10 + 0x18 * (levels - 2);
-        im.level_off = rd64(lv), im.level_size = rd64(lv + 8);
-        if (im.level_off + im.level_size > b.sec[im.sec].size) fail("%s: RomFS lies outside its section", b.name.c_str());
-        uint8_t rh[0x50];
-        im.read_section(im.level_off, rh, sizeof rh);
-        uint64_t dir_off = rd64(rh + 0x18), dir_size = rd64(rh + 0x20), file_off = rd64(rh + 0x38), file_size = rd64(rh + 0x40);
-        im.data_off = rd64(rh + 0x48);
-        if (rd64(rh) != 0x50 || dir_size > (64u << 20) || file_size > (64u << 20) || dir_off + dir_size > im.level_size ||
-            file_off + file_size > im.level_size)
-            fail("%s: the RomFS header does not decrypt (wrong title key?)", b.name.c_str());
-        std::vector<uint8_t> dirs(dir_size), filet(file_size);
-        im.read_section(im.level_off + dir_off, dirs.data(), dirs.size());
-        im.read_section(im.level_off + file_off, filet.data(), filet.size());
-        std::vector<RomfsFile> rf;
-        std::vector<std::string> rd;
-        walk_romfs(dirs, filet, 0, "", rf, rd, 0);
-        auto parent_of = [](const std::string& p) {
-            size_t s = p.rfind('/');
-            return s == std::string::npos ? std::string() : p.substr(0, s);
-        };
-        auto name_of = [](const std::string& p) {
-            size_t s = p.rfind('/');
-            return s == std::string::npos ? p : p.substr(s + 1);
-        };
-        im.entries[""] = Entry{0, 0, true};
-        for (const std::string& dpath : rd) {
-            im.entries[dpath] = Entry{0, 0, true};
-            im.kids[parent_of(dpath)].push_back(name_of(dpath));
+        // RomFS: base section (sparse or plain), overlaid with the update's BKTR patch (or full replacement) if present.
+        if (base_romfs < 0) fail("%s has no RomFS", b.name.c_str());
+        if (!im.patch && b.sec[base_romfs].is_sparse())
+            fail("%s holds only part of the game (the rest comes with its update): install the update NSP", b.name.c_str());
+        Storage* base_sec = b.sec[base_romfs].is_sparse() ? sparse_section(b, base_romfs) : plain_section(b, base_romfs);
+        const Storage* romfs_sec = base_sec;
+        Nca* romfs_nca = &b;
+        int romfs_sec_idx = base_romfs;
+        if (im.patch && patch_romfs >= 0) {
+            if (im.patch->sec[patch_romfs].is_patch()) {
+                romfs_sec = patched_section(*im.patch, patch_romfs, base_sec);
+            } else {
+                romfs_sec = plain_section(*im.patch, patch_romfs);
+            }
+            romfs_nca = im.patch.get();
+            romfs_sec_idx = patch_romfs;
+        } else if (b.sec[base_romfs].is_sparse()) {
+            fail("%s holds only part of the game; the update has no patch RomFS", b.name.c_str());
         }
-        for (const RomfsFile& f : rf) {
-            if (im.data_off + f.off + f.size > im.level_size) fail("RomFS: %s lies outside the image", f.path.c_str());
-            im.entries[f.path] = Entry{f.off, f.size, false};
-            im.kids[parent_of(f.path)].push_back(name_of(f.path));
+        parse_romfs_data(*romfs_nca, romfs_sec_idx, romfs_sec, im.romfs);
+
+        // Add-On Content (DLC / PublicData NCAs) matching this title's AOC base ID.
+        const uint64_t aoc_base = app + 0x1000ull;
+        for (auto& n : sc.aocs) {
+            if ((n->title_id & ~0xFFFull) != aoc_base) continue;
+            int idx = int(n->title_id & 0xFFFull);
+            if (idx <= 0) continue;
+            if (!n->key_ok) fail("%s: %s", n->name.c_str(), n->key_problem.c_str());
+            Impl::AocData ad;
+            int sec = -1;
+            for (int i = 0; i < 4 && sec < 0; i++)
+                if (n->sec[i].present && n->sec[i].partition() == 0) sec = i;
+            if (sec >= 0) {
+                Storage* st = plain_section(*n, sec);
+                parse_romfs_data(*n, sec, st, ad.romfs);
+            } else {
+                ad.romfs.entries[""] = Entry{0, 0, true};
+            }
+            ad.nca = std::move(n);
+            im.aocs[idx] = std::move(ad);
         }
         return g;
     } catch (const Fail& e) {
